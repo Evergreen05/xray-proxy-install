@@ -4,12 +4,12 @@
 
 **中文** · [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v4.5.5-blue)
+![Version](https://img.shields.io/badge/version-v4.5.7-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本（v4.5.5），支持自动 BBR 优化、自动 Swap 配置、Clash 订阅生成、多发行版兼容。Fragment 分片仅在客户端订阅侧生效，服务端不再保留无效 fragment 配置。
+VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本（v4.5.7），支持自动 BBR 优化、自动 Swap 配置、Clash 订阅生成、多发行版兼容。Fragment 分片仅在客户端订阅侧生效，服务端不再保留无效 fragment 配置。
 
 </div>
 
@@ -263,7 +263,7 @@ proxy-manager restart    # 重启所有服务
 proxy-manager config     # 查看 Xray 配置（JSON 格式化输出）
 proxy-manager rules      # 查看 Clash 规则文件路径
 proxy-manager log        # 查看 Xray 最近 50 行日志
-proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书）
+proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书，加 -y 跳过确认）
 ```
 
 ## 端口要求
@@ -350,6 +350,19 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 - **配置预检**：jq 验证 JSON 合法性 + `xray run -test` 语义校验，不合格中止部署并回滚；Reality dest 在 Step 7 额外进行 TLS1.3 + h2 预检并自动替补
 
 ## 版本更新说明
+
+### v4.5.7
+
+- **并发锁双字段判定**：锁内容改为 `xlock + PID + starttime` 三元组，免疫 PID 复用与僵尸进程误判，兼容 `bash <(curl)` 执行形态；
+- **非交互 stdin 自动转无人值守**：检测到 stdin 非终端时自动启用 `-y` 模式，防止 `curl | bash` 管道执行吞脚本字节；
+- **dest 兜底保留原端口**：备用域名替换时沿用主条目原始 Reality 端口，不再写死 443；
+- **其他**：Swap 创建逻辑抽函数且仅全新创建时加回滚项、`limit_req` 探测三态化并打印真实报错、firewalld 批量放行单次 reload、日志输出带时间戳。
+
+### v4.5.6
+
+- **ShellCheck 清理与审查修复**：Swap 创建失败不再中止部署、BusyBox `dd` 兼容、`config.json` / `proxy-manager.env` 权限收敛；
+- **`proxy-manager` 增强**：`config` 命令脱敏显示 privateKey、`uninstall` 支持 `-y` 跳过确认、`get_sub_url` 补齐 `http.d` 兜底、IP 缓存优先减少外网探测；
+- **其他**：健康检查 `localhost` 回退、Nginx 隐藏版本号、锁文件 `600` 权限、SELinux 尝试 `semanage` 持久化。
 
 ### v4.5.5
 

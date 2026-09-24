@@ -4,12 +4,12 @@
 
 [中文](README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v4.5.5-blue)
+![Version](https://img.shields.io/badge/version-v4.5.7-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e-commerce networks (v4.5.5). BBR optimization, auto Swap, Clash subscription, multi-distro support. Fragment splitting takes effect on the client subscription side only; the server no longer keeps an invalid fragment config.
+VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e-commerce networks (v4.5.7). BBR optimization, auto Swap, Clash subscription, multi-distro support. Fragment splitting takes effect on the client subscription side only; the server no longer keeps an invalid fragment config.
 
 </div>
 
@@ -261,7 +261,7 @@ proxy-manager restart    # Restart all services
 proxy-manager config     # View Xray config (JSON formatted)
 proxy-manager rules      # View Clash rules file path
 proxy-manager log        # View last 50 lines of Xray logs
-proxy-manager uninstall  # Completely uninstall (configs, certs, rules)
+proxy-manager uninstall  # Completely uninstall (configs, certs, rules; add -y to skip confirmation)
 ```
 
 ## Required Ports
@@ -348,6 +348,19 @@ Auto-installed packages:
 - **Config pre-check**: jq JSON validation + `xray run -test` semantic check; aborts and rolls back on failure; Reality dest is additionally preflighted for TLS1.3 + h2 in Step 7 with automatic fallback
 
 ## Version History
+
+### v4.5.7
+
+- **Two-field concurrency lock**: lock content is now `xlock + PID + starttime`, immune to PID reuse and zombie false positives, compatible with `bash <(curl)` execution;
+- **Non-interactive stdin auto-fallback**: forces unattended (`-y`) mode when stdin is not a TTY, preventing `curl | bash` from consuming script bytes;
+- **Dest fallback keeps the original port**: backup domains inherit the primary Reality port instead of hardcoded 443;
+- **Other**: Swap creation extracted into a function with rollback only for fresh files, three-state `limit_req` detection with real error output, single firewalld reload, timestamped logs.
+
+### v4.5.6
+
+- **ShellCheck cleanup**: Swap failure no longer aborts deployment, BusyBox `dd` compatible, tighter permissions on `config.json` / `proxy-manager.env`;
+- **`proxy-manager` improvements**: redacted privateKey in `config`, `uninstall -y` flag, `http.d` fallback in `get_sub_url`, cached server IP;
+- **Other**: `localhost` fallback in health checks, hidden nginx version, `600` lock file, persistent SELinux labeling via `semanage` when available.
 
 ### v4.5.5
 

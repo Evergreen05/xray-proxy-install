@@ -45,6 +45,9 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
+# 单一版本源：改这里即可同步 install.sh 头部注释与 proxy-manager 输出
+SCRIPT_VERSION="v4.5.7"
+
 # 非交互模式支持
 AUTO_YES=0
 for arg in "$@"; do
@@ -62,10 +65,10 @@ for arg in "$@"; do
     esac
 done
 
-log() { echo -e "${GREEN}[INFO]${NC} $1"; }
-warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
-error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
-info() { echo -e "${BLUE}[INFO]${NC} $1"; }
+log() { echo -e "${GREEN}[INFO $(date '+%H:%M:%S')]${NC} $1"; }
+warn() { echo -e "${YELLOW}[WARN $(date '+%H:%M:%S')]${NC} $1"; }
+error() { echo -e "${RED}[ERROR $(date '+%H:%M:%S')]${NC} $1"; exit 1; }
+info() { echo -e "${BLUE}[INFO $(date '+%H:%M:%S')]${NC} $1"; }
 
 # 非交互 stdin 守卫：curl|bash 管道执行时 bash 增量读取脚本，任何 read 都会把后续
 # 脚本文本当作输入吞掉，轻则变量拿到乱值、重则解析错位崩溃。检测到非终端 stdin
@@ -152,7 +155,7 @@ add_rollback() {
 rollback_uninstall_xray() {
     local rb_tmp
     rb_tmp=$(mktemp 2>/dev/null || echo "/tmp/xray-rb.$$.sh")
-    if curl -fsSL "${XRAY_INSTALL_URL}" -o "$rb_tmp" 2>/dev/null && [ -s "$rb_tmp" ]; then
+    if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "${XRAY_INSTALL_URL}" -o "$rb_tmp" 2>/dev/null && [ -s "$rb_tmp" ]; then
         # 用 bash tmpfile remove（不带 @）：file 成为 $0，remove 成为 $1，避免 bash -c 嵌套引号地狱
         bash "$rb_tmp" remove 2>/dev/null || echo "[WARN] Xray 回滚卸载脚本执行失败，请手动清理"
     else
@@ -219,6 +222,8 @@ fi
 if ! ( set -o noclobber; printf '%s %s %s\n' "$LOCK_FORMAT" "$$" "$MY_STARTTIME" > "$LOCK_FILE" ) 2>/dev/null; then
     error "检测到 install.sh 已在运行（锁文件 ${LOCK_FILE}），本次部署中止"
 fi
+# 锁文件仅属主可读写，防止其他本地用户伪造锁造成 DoS
+chmod 600 "$LOCK_FILE" 2>/dev/null || true
 
 # ============================================
 # 部署参数（单一事实源：端口/域名/节点名全部由此派生）
@@ -377,6 +382,7 @@ service_manage() {
     elif command -v service &>/dev/null; then
         case "$action" in
             enable)  update-rc.d "$service" defaults 2>/dev/null || chkconfig "$service" on 2>/dev/null || true ;;
+            disable) update-rc.d "$service" remove 2>/dev/null || chkconfig "$service" off 2>/dev/null || true ;;
             start)   service "$service" start ;;
             stop)    service "$service" stop ;;
             restart) service "$service" restart ;;
@@ -385,6 +391,7 @@ service_manage() {
     elif command -v rc-service &>/dev/null; then
         case "$action" in
             enable)  rc-update add "$service" default 2>/dev/null || true ;;
+            disable) rc-update del "$service" default 2>/dev/null || true ;;
             start)   rc-service "$service" start ;;
             stop)    rc-service "$service" stop ;;
             restart) rc-service "$service" restart ;;
@@ -599,11 +606,15 @@ if command -v xray &>/dev/null && [ -f /usr/local/etc/xray/config.json ]; then
     warn "检测到已安装 Xray，将进行覆盖安装（原配置已备份，部署失败时自动还原）"
     PREV_CONFIG_BACKUP="/usr/local/etc/xray/config.json.prevbak"
     cp -f /usr/local/etc/xray/config.json "$PREV_CONFIG_BACKUP" 2>/dev/null || PREV_CONFIG_BACKUP=""
+    # 备份文件含 UUID / privateKey，权限与原文件保持一致，防止备份扩大密钥暴露面
+    [ -n "$PREV_CONFIG_BACKUP" ] && chmod 600 "$PREV_CONFIG_BACKUP" 2>/dev/null || true
     if [ -f /etc/xray/server.crt ]; then
         cp -f /etc/xray/server.crt /etc/xray/server.crt.prevbak 2>/dev/null || true
+        chmod 644 /etc/xray/server.crt.prevbak 2>/dev/null || true
     fi
     if [ -f /etc/xray/server.key ]; then
         cp -f /etc/xray/server.key /etc/xray/server.key.prevbak 2>/dev/null || true
+        chmod 600 /etc/xray/server.key.prevbak 2>/dev/null || true
     fi
     service_manage stop xray 2>/dev/null || true
     sleep 1
@@ -901,7 +912,7 @@ step "安装 Xray-core"
 # 用 bash tmpfile install（不带 @）：file 成为 $0，install 成为 $1。
 # install-release.sh 只用 $0 做错误消息前缀，不依赖 $0 做功能性逻辑（官方用 @ 占位也证明此点）。
 XRAY_INSTALLER_TMP=$(mktemp 2>/dev/null || echo "/tmp/xray-install.$$.sh")
-if curl -fsSL "$XRAY_INSTALL_URL" -o "$XRAY_INSTALLER_TMP" && [ -s "$XRAY_INSTALLER_TMP" ]; then
+if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "$XRAY_INSTALL_URL" -o "$XRAY_INSTALLER_TMP" && [ -s "$XRAY_INSTALLER_TMP" ]; then
     if ! bash "$XRAY_INSTALLER_TMP" install --version "${XRAY_VERSION}"; then
         warn "指定版本 ${XRAY_VERSION} 安装失败，回退到最新版本..."
         bash "$XRAY_INSTALLER_TMP" install || { rm -f "$XRAY_INSTALLER_TMP"; error "Xray 安装失败，请检查网络或手动安装"; }
@@ -1877,6 +1888,9 @@ server {
     listen ${SUB_PORT};
     server_name _;
 
+    # 隐藏 nginx 版本号，减少指纹信息
+    server_tokens off;
+
     # 订阅端点不写访问日志，减少日志噪音并保护订阅路径隐私
     access_log off;
 
@@ -1916,7 +1930,13 @@ NGINXEOF
 # 设置 SELinux 上下文（CentOS/RHEL/Fedora），防止 403 Forbidden
 if command -v chcon &>/dev/null && command -v selinuxenabled &>/dev/null; then
     if selinuxenabled 2>/dev/null; then
-        chcon -Rt httpd_sys_content_t "$WEB_ROOT" 2>/dev/null || true
+        # semanage 持久化优先（chcon 重打标签后重启失效）；无 semanage 时回退 chcon 即时生效
+        if command -v semanage &>/dev/null; then
+            semanage fcontext -a -t httpd_sys_content_t "${WEB_ROOT}(/.*)?" 2>/dev/null || true
+            restorecon -Rv "$WEB_ROOT" 2>/dev/null || chcon -Rt httpd_sys_content_t "$WEB_ROOT" 2>/dev/null || true
+        else
+            chcon -Rt httpd_sys_content_t "$WEB_ROOT" 2>/dev/null || true
+        fi
     fi
 fi
 
@@ -2003,6 +2023,7 @@ step "创建管理脚本"
 
 cat > /etc/proxy-manager.env << ENVEOF
 # proxy-manager 运行参数（由 install.sh 生成，重装时自动更新）
+SCRIPT_VERSION="${SCRIPT_VERSION}"
 PROXY_PORTS="${PROXY_PORTS[*]}"
 REALITY_PORTS="${REALITY_PORTS[*]}"
 CDN_LABELS="${CDN_LABELS}"
@@ -2012,13 +2033,14 @@ NGINX_CONF_DIR="${NGINX_CONF_DIR}"
 SUB_PORT="${SUB_PORT}"
 SUB_PATH="${SUB_PATH}"
 NGINX_DEFAULT_SYMLINK="${NGINX_DEFAULT_SYMLINK:-0}"
+INSTALL_SERVER_IP="${SERVER_IP}"
 ENVEOF
 # env 含 SUB_PATH（订阅唯一路径，等同访问凭据），禁止其他用户读取
 chmod 600 /etc/proxy-manager.env
 
 cat > /usr/local/bin/proxy-manager << 'MGRSCRIPT'
 #!/bin/bash
-# Xray Proxy Manager v4.5.7
+# Xray Proxy Manager __MGR_VERSION__
 # https://github.com/Evergreen05/xray-proxy-install
 
 RED='\033[0;31m'
@@ -2042,6 +2064,7 @@ NGINX_CONF_DIR=${NGINX_CONF_DIR:-/etc/nginx/conf.d}
 SUB_PORT=${SUB_PORT:-10707}
 SUB_PATH=${SUB_PATH:-}
 NGINX_DEFAULT_SYMLINK=${NGINX_DEFAULT_SYMLINK:-0}
+INSTALL_SERVER_IP=${INSTALL_SERVER_IP:-}
 
 service_manage() {
     local action=$1
@@ -2080,10 +2103,16 @@ is_service_active() {
 }
 
 # 获取公网 IP（多源容错，与 install.sh 源列表保持一致）
+# 优先使用部署时写入 env 的缓存 IP（即时返回，避免每次 info/sub 都触发 4 源外网探测）；
+# 若服务器 IP 已变更，删除 /etc/proxy-manager.env 中的 INSTALL_SERVER_IP 行后会自动重新探测
 get_server_ip() {
+    if [ -n "${INSTALL_SERVER_IP:-}" ]; then
+        echo "$INSTALL_SERVER_IP"
+        return 0
+    fi
     local src resp ip=""
     for src in ifconfig.me ipinfo.io/ip ip.sb icanhazip.com; do
-        resp=$(curl -s4 --connect-timeout 5 --max-time 10 "https://${src}" 2>/dev/null || true)
+        resp=$(curl -s4 --connect-timeout 3 --max-time 6 "https://${src}" 2>/dev/null || true)
         ip=$(echo "$resp" | grep -Eo '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
         [ -n "$ip" ] && break
     done
@@ -2171,7 +2200,8 @@ port_check() {
 # 提取订阅地址（供 sub 命令使用）
 get_sub_url() {
     local conf=""
-    for c in "$NGINX_CONF_DIR/proxy-sub.conf" /etc/nginx/sites-available/proxy-sub-secure; do
+    # 查找清单与 show_info() 保持一致（含 Alpine 的 http.d 布局兜底）
+    for c in "$NGINX_CONF_DIR/proxy-sub.conf" /etc/nginx/http.d/proxy-sub.conf /etc/nginx/sites-available/proxy-sub-secure; do
         [ -f "$c" ] && conf="$c" && break
     done
     [ -z "$conf" ] && return 1
@@ -2241,8 +2271,8 @@ case "$1" in
         echo -e "${GREEN}服务已启动${NC}"
         ;;
     config)
-        echo -e "${GREEN}Xray 配置:${NC}"
-        jq . /usr/local/etc/xray/config.json
+        echo -e "${GREEN}Xray 配置 (privateKey 已脱敏，完整密钥请用 root 查看原文件):${NC}"
+        jq '(.inbounds[] | select(.streamSettings.realitySettings.privateKey) | .streamSettings.realitySettings.privateKey) = "***REDACTED***"' /usr/local/etc/xray/config.json
         ;;
     rules)
         RULES_PATH="${WEB_ROOT:-/usr/share/nginx/html}/clash.yaml"
@@ -2269,10 +2299,13 @@ case "$1" in
         ;;
     uninstall)
         echo -e "${RED}即将卸载代理服务!${NC}"
-        read -r -p "确认卸载？(y/n): " CONFIRM || CONFIRM=""
-        if [[ "$CONFIRM" != "y" && "$CONFIRM" != "Y" ]]; then
-            echo "已取消"
-            exit 0
+        # 非交互支持：proxy-manager uninstall -y/--yes 跳过确认（与 install.sh -y 语义一致）
+        if [ "${2:-}" != "-y" ] && [ "${2:-}" != "--yes" ]; then
+            read -r -p "确认卸载？(y/n): " CONFIRM || CONFIRM=""
+            if [[ "$CONFIRM" != "y" && "$CONFIRM" != "Y" ]]; then
+                echo "已取消"
+                exit 0
+            fi
         fi
         service_manage stop xray 2>/dev/null || true
         service_manage stop nginx 2>/dev/null || true
@@ -2324,7 +2357,7 @@ case "$1" in
         # 避免直接 bash -c "$(curl)" 模式：curl 失败时 bash -c "" 返回 0，会误判为卸载成功
         # 用 bash tmpfile remove（不带 @）：file 成为 $0，remove 成为 $1
         XRAY_UNINSTALL_TMP=$(mktemp 2>/dev/null || echo "/tmp/xray-uninstall.$$.sh")
-        if curl -fsSL "https://github.com/XTLS/Xray-install/raw/main/install-release.sh" -o "$XRAY_UNINSTALL_TMP" 2>/dev/null && [ -s "$XRAY_UNINSTALL_TMP" ]; then
+        if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "https://github.com/XTLS/Xray-install/raw/main/install-release.sh" -o "$XRAY_UNINSTALL_TMP" 2>/dev/null && [ -s "$XRAY_UNINSTALL_TMP" ]; then
             bash "$XRAY_UNINSTALL_TMP" remove 2>/dev/null || warn "Xray 卸载脚本执行失败，请手动清理 /usr/local/bin/xray 和 systemd 服务文件"
         else
             warn "无法下载 Xray 卸载脚本（GitHub 不可达），请手动执行: bash -c \"\$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)\" @ remove"
@@ -2341,7 +2374,7 @@ case "$1" in
         echo -e "${GREEN}卸载完成${NC}"
         ;;
     *)
-        echo -e "${BLUE}Xray Proxy Manager v4.5.7${NC}"
+        echo -e "${BLUE}Xray Proxy Manager __MGR_VERSION__${NC}"
         echo -e "GitHub: https://github.com/Evergreen05/xray-proxy-install"
         echo ""
         echo "用法: proxy-manager <命令>"
@@ -2357,12 +2390,14 @@ case "$1" in
         echo "  info      - 查看服务器和订阅信息"
         echo "  sub       - 仅输出订阅地址"
         echo "  test      - 测试 Xray 与 Nginx 配置"
-        echo "  uninstall - 卸载代理服务"
+        echo "  uninstall - 卸载代理服务 (加 -y 跳过确认)"
         ;;
 esac
 MGRSCRIPT
 
 chmod +x /usr/local/bin/proxy-manager
+# 将单一版本源写入已生成的管理脚本（heredoc 为引用 quoted 形态，不做变量展开）
+sed -i "s/__MGR_VERSION__/${SCRIPT_VERSION}/g" /usr/local/bin/proxy-manager 2>/dev/null || true
 add_rollback "rm -f /usr/local/bin/proxy-manager"
 
 # ============================================
@@ -2429,6 +2464,11 @@ done
 # curl 连接失败时自身已输出 000 且退出码非 0，不可再 || echo "000"（会拼接成 000000）
 SUB_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${SUB_PORT}/${SUB_PATH}" 2>/dev/null || true)
 SUB_HTTP_CODE=${SUB_HTTP_CODE:-000}
+# 127.0.0.1 不通时回退 localhost（IPv6-only 或 loopback 特殊配置环境）
+if [ "$SUB_HTTP_CODE" != "200" ]; then
+    SUB_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:${SUB_PORT}/${SUB_PATH}" 2>/dev/null || true)
+    SUB_HTTP_CODE=${SUB_HTTP_CODE:-000}
+fi
 if [ "$SUB_HTTP_CODE" = "200" ]; then
     log "订阅端点 (Clash): 可访问"
 else
@@ -2437,6 +2477,10 @@ else
 fi
 VLESS_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${SUB_PORT}/${SUB_PATH}-vless" 2>/dev/null || true)
 VLESS_HTTP_CODE=${VLESS_HTTP_CODE:-000}
+if [ "$VLESS_HTTP_CODE" != "200" ]; then
+    VLESS_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:${SUB_PORT}/${SUB_PATH}-vless" 2>/dev/null || true)
+    VLESS_HTTP_CODE=${VLESS_HTTP_CODE:-000}
+fi
 if [ "$VLESS_HTTP_CODE" = "200" ]; then
     log "订阅端点 (VLESS): 可访问"
 else
