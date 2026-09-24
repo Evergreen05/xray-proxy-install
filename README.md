@@ -4,13 +4,35 @@
 
 **中文** · [English](README.en.md)
 
-</div>
-
----
+![Version](https://img.shields.io/badge/version-v4.5.5-blue)
+[![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
+![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
+![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
 VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本（v4.5.5），支持自动 BBR 优化、自动 Swap 配置、Clash 订阅生成、多发行版兼容。Fragment 分片仅在客户端订阅侧生效，服务端不再保留无效 fragment 配置。
 
-[![GitHub](https://img.shields.io/badge/GitHub-Evergreen05/xray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
+</div>
+
+## 目录
+
+- [快速开始](#快速开始)
+- [功能特性](#功能特性)
+- [支持的操作系统](#支持的操作系统)
+- [重要提示](#重要提示)
+- [部署流程](#部署流程)
+- [节点配置](#节点配置)
+- [分流规则](#分流规则)
+- [DNS 优化](#dns-优化)
+- [部署后管理](#部署后管理)
+- [端口要求](#端口要求)
+- [客户端配置](#客户端配置)
+- [系统优化参数](#系统优化参数)
+- [故障排查](#故障排查)
+- [文件路径](#文件路径)
+- [卸载](#卸载)
+- [版本更新说明](#版本更新说明)
+
+---
 
 ## 快速开始
 
@@ -192,9 +214,9 @@ bash install.sh
 | `lancidr` | 局域网 CIDR 段 | DIRECT |
 | `cncidr` | 中国 CIDR 段 | DIRECT |
 | `proxy` | 境外/被墙域名 | Proxy |
-| `apple` | Apple 服务 | Proxy |
+| `apple` | Apple 服务 | DIRECT |
 | `google` | Google 服务 | Proxy |
-| `icloud` | iCloud 服务 | Proxy |
+| `icloud` | iCloud 服务 | DIRECT |
 | `telegramcidr` | Telegram IP 段 | Proxy |
 | `applications` | 应用层进程规则 | DIRECT |
 
@@ -333,6 +355,9 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 
 - **Clash 分流严格对齐官方规则**：rule-providers 补齐 `gfw` / `tld-not-cn` 两个规则集，与 Loyalsoldier/clash-rules 官方 README 的 13 个 provider 完全一致；`icloud` / `apple` 域名由走代理改回官方默认的 `DIRECT`；rules 条目与顺序保持与官方白名单模式逐条一致（官方示例中的 `PROXY` 策略对应本配置的 `Proxy` 分组）。
 
+<details>
+<summary>历史版本（v4.5.4 及更早，点击展开）</summary>
+
 ### v4.5.4
 
 - **修复 `limit_req` 检测失效**：检测用临时配置文件名以 `.` 开头，而 nginx include 走 libc `glob()`（`*` 不匹配 dot 文件），测试文件永不生效导致检测恒为可用；改为非点文件名并在写入前清理历史残留，未编译该模块的自定义构建上不再误报；
@@ -392,6 +417,8 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 - `pkill` 使用 `-x` 精确匹配，防止误杀其他进程；
 - 配置语义预检（`xray run -test`）调整至证书生成之后，避免证书尚未生成时预检必然失败；
 - 订阅路径生成改用 `openssl rand -hex 8` 定长输出，避免 `tr | head` 管道被 SIGPIPE 截断导致静默回滚。
+
+</details>
 
 ## 故障排查
 

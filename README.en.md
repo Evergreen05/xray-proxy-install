@@ -4,13 +4,33 @@
 
 [中文](README.md) · **English**
 
-</div>
-
----
+![Version](https://img.shields.io/badge/version-v4.5.5-blue)
+[![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
+![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
+![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
 VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e-commerce networks (v4.5.5). BBR optimization, auto Swap, Clash subscription, multi-distro support. Fragment splitting takes effect on the client subscription side only; the server no longer keeps an invalid fragment config.
 
-[![GitHub](https://img.shields.io/badge/GitHub-Evergreen05/xray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
+</div>
+
+## Contents
+
+- [Quick Start](#quick-start)
+- [Features](#features)
+- [Supported Operating Systems](#supported-operating-systems)
+- [Important Notes](#important-notes)
+- [Installation Process](#installation-process)
+- [Node Configuration](#node-configuration)
+- [Routing Rules](#routing-rules)
+- [DNS Optimization](#dns-optimization)
+- [Post-Deployment Management](#post-deployment-management)
+- [Required Ports](#required-ports)
+- [Client Setup](#client-setup)
+- [Troubleshooting](#troubleshooting)
+- [File Paths](#file-paths)
+- [Version History](#version-history)
+
+---
 
 ## Quick Start
 
@@ -192,9 +212,9 @@ The generated Clash subscription uses [Loyalsoldier/clash-rules](https://github.
 | `lancidr` | LAN CIDR ranges | DIRECT |
 | `cncidr` | China CIDR ranges | DIRECT |
 | `proxy` | Foreign/blocked domains | Proxy |
-| `apple` | Apple services | Proxy |
+| `apple` | Apple services | DIRECT |
 | `google` | Google services | Proxy |
-| `icloud` | iCloud services | Proxy |
+| `icloud` | iCloud services | DIRECT |
 | `telegramcidr` | Telegram IP ranges | Proxy |
 | `applications` | App-level process rules | DIRECT |
 
@@ -333,6 +353,9 @@ Auto-installed packages:
 
 - **Clash rules strictly aligned with the official ruleset**: rule-providers now include the `gfw` and `tld-not-cn` sets, matching all 13 providers from the Loyalsoldier/clash-rules official README; `icloud` / `apple` domains are restored to the official default `DIRECT` (previously routed through the proxy); rule entries and order stay identical to the official whitelist mode (the official `PROXY` policy maps to the `Proxy` group defined in this config).
 
+<details>
+<summary>History (v4.5.4 and earlier, click to expand)</summary>
+
 ### v4.5.4
 
 - **Fixed `limit_req` detection again**: the detection temp file started with a `.`, and nginx include wildcards use libc `glob()` (`*` never matches dotfiles), so the test config was never included and the check always reported the module as available. The file no longer starts with a dot, and stale leftovers are cleaned before each write so a crashed run can't leave a file that breaks `nginx -t` forever on builds without the module.
@@ -392,6 +415,8 @@ Auto-installed packages:
 - `pkill` uses `-x` exact matching to avoid accidental kills.
 - Config semantic pre-check (`xray run -test`) moved after certificate generation to avoid the inevitable failure caused by missing certs.
 - Subscription path generation switched to `openssl rand -hex 8` fixed-length output to avoid the `tr | head` SIGPIPE issue that silently triggered rollback.
+
+</details>
 
 ## Troubleshooting
 
