@@ -4,12 +4,12 @@
 
 **中文** · [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v4.5.7-blue)
+![Version](https://img.shields.io/badge/version-v4.5.8-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本（v4.5.7），支持自动 BBR 优化、自动 Swap 配置、Clash 订阅生成、多发行版兼容。Fragment 分片仅在客户端订阅侧生效，服务端不再保留无效 fragment 配置。
+VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本（v4.5.8），支持自动 BBR 优化、自动 Swap 配置、Clash 订阅生成、多发行版兼容。Fragment 分片仅在客户端订阅侧生效，服务端不再保留无效 fragment 配置。
 
 </div>
 
@@ -42,7 +42,7 @@ VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本�
 - 支持的操作系统：Ubuntu 16.04+、Debian 9+、CentOS 7+、RHEL 7+、Rocky/Alma/Anolis 8+、Fedora 29+、openSUSE、Arch、Alpine（需预装 bash）
 - 内核建议 4.9+（启用 BBR 拥塞控制）
 - 云服务器安全组放行端口：**443**、**8443**、**8880**、**10707**
-- 系统需预装 `curl` 或 `wget`（大多数系统默认已安装）
+- 系统需预装 `curl`，脚本在安装依赖之前就会用它获取公网 IPv4 地址
 
 ### 方式一：一键安装（推荐）
 
@@ -52,7 +52,7 @@ VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本�
 bash <(curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh)
 ```
 
-或使用 `wget`：
+也可使用 `wget` 下载。管道运行会自动进入无人值守模式。
 
 ```bash
 wget -qO- https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh | bash
@@ -104,9 +104,9 @@ bash install.sh
 - **跨服务管理**：支持 systemd/sysvinit/OpenRC 三种服务管理器
 - **防火墙自动放行**：自动配置 ufw/firewalld/iptables（含规则持久化）
 - **SELinux 兼容**：CentOS/RHEL/Anolis 自动设置 httpd_sys_content_t 上下文
-- **失败自动回滚**：部署过程中任意步骤失败自动回滚所有变更（覆盖安装时还原旧配置）
+- **失败自动回滚**会恢复脚本接管的配置文件，并尝试恢复原有服务状态。具体范围见[故障排查](#部署失败自动回滚)。
 - **管理脚本**：部署后提供 `proxy-manager` 命令管理服务（含配置测试、订阅地址查询）
-- **密钥兜底**：多种 X25519 密钥提取与校验模式（含 JSON、正则、OpenSSL 本地生成等 5 种兜底），兼容不同 Xray 版本输出
+- **密钥兼容性**支持带标签、JSON 和双行格式。无法识别时使用 OpenSSL 生成 X25519 密钥对。
 
 ## 支持的操作系统
 
@@ -130,7 +130,7 @@ bash install.sh
 
 ## 重要提示
 
-- **订阅默认走 HTTP**：部署完成后生成的订阅链接是 `http://IP:10707/随机路径`。HTTP 明文传输可能被中间人截获，建议仅在可信网络使用，或通过 SFTP/SCP 直接下载 `/usr/share/nginx/html/clash.yaml` 到本地。如需 HTTPS 必须自备域名和证书。最安全的做法是不通过公网订阅链接，直接用 SFTP/SCP 把配置文件拉到本地。
+- **订阅默认走 HTTP**：部署完成后生成的订阅链接是 `http://IP:10707/随机路径`。HTTP 明文传输可能被中间人截获，建议仅在可信网络使用，或通过 SFTP/SCP 直接下载 `/var/lib/xray-proxy/subscriptions/clash.yaml` 到本地。如需 HTTPS 必须自备域名和证书。最安全的做法是不通过公网订阅链接，直接用 SFTP/SCP 把配置文件拉到本地。
 - **TLS 节点需跳过证书校验**：8443 端口使用自签名证书，客户端必须开启 `skip-cert-verify`。
 - **Reality 是主力节点**：443 端口 Reality 节点无需额外设置，推荐日常使用；TLS 与 XHTTP 作为备用/兼容性节点。
 
@@ -143,10 +143,10 @@ bash install.sh
 | 预检 | 系统检测与权限检查（必须 root） |
 | 1 | 获取服务器公网 IP + NTP 时钟同步检测 |
 | 2 | 内存检查与 Swap 配置（交互模式询问是否配置及大小，-y 跳过） |
-| 3 | 环境检查与端口冲突检测（停止旧服务、清理残留、备份旧配置） |
+| 3 | 记录原有服务状态并检查端口冲突。已有 Xray 使用的端口在第 6 步复查 |
 | 4 | 系统更新与依赖安装 |
 | 5 | 网络内核优化（BBR/TCP/文件描述符，交互模式询问带宽智能计算参数，-y 用默认值） |
-| 6 | 安装 Xray-core（固定版本，失败回退最新版） |
+| 6 | 下载并检查安装脚本，备份配置，停止已有 Xray 并安装核心（固定版本失败时回退最新版） |
 | 7 | 生成 UUID、X25519 密钥对、Short ID、订阅路径；**预检 Reality dest（TLS1.3 + h2），失败自动从备用池替补** |
 | 8 | 生成 Xray 配置文件（3 个入站：Reality + TLS + XHTTP）+ 配置预检 |
 | 9 | 生成自签名 ECC 证书（SAN 覆盖伪装域名）并设置安全权限 |
@@ -154,7 +154,7 @@ bash install.sh
 | 11 | 配置 Nginx 订阅端点（Clash + VLESS 两个端点） |
 | 12 | 配置 systemd 服务限制并启动服务（含证书权限自动修复） |
 | 13 | 创建 `proxy-manager` 管理脚本 |
-| 14 | 防火墙放行与健康检查 |
+| 14 | 检查服务、端口及两份订阅内容，通过后设置开机启动并放行防火墙 |
 | 输出 | 打印部署结果、节点清单、订阅地址 |
 
 ## 节点配置
@@ -260,11 +260,13 @@ proxy-manager test       # 测试 Xray 与 Nginx 配置是否合法
 proxy-manager start      # 启动所有服务
 proxy-manager stop       # 停止所有服务
 proxy-manager restart    # 重启所有服务
-proxy-manager config     # 查看 Xray 配置（JSON 格式化输出）
+proxy-manager config     # 查看 Xray 配置（隐藏 privateKey）
 proxy-manager rules      # 查看 Clash 规则文件路径
 proxy-manager log        # 查看 Xray 最近 50 行日志
 proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书，加 -y 跳过确认）
 ```
+
+`proxy-manager test` 会同时检查 Xray 和 Nginx，任一项失败即返回非零退出码。`start`、`stop` 和 `restart` 也会分别报告两项服务的执行结果。
 
 ## 端口要求
 
@@ -350,6 +352,13 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 - **配置预检**：jq 验证 JSON 合法性 + `xray run -test` 语义校验，不合格中止部署并回滚；Reality dest 在 Step 7 额外进行 TLS1.3 + h2 预检并自动替补
 
 ## 版本更新说明
+
+### v4.5.8
+
+- 安装前检查端口冲突，保留现有 Web 服务与默认站点。即使使用 `-y`，端口冲突也会中止部署。
+- 订阅文件改存到 `/var/lib/xray-proxy/subscriptions/`。旧版升级时，脚本只清理原环境文件指定目录里包含旧节点 UUID 的订阅文件。请检查其他旧副本，并更新自行维护的下载或备份路径。
+- 两个订阅地址的响应内容必须与本地生成的文件一致。配置错误、服务未启动或订阅校验失败时，安装返回非零退出码并尝试恢复。
+- `proxy-manager info` 只显示安装时记录的公钥。卸载脚本下载或语法检查失败时，原配置和服务保持不变。
 
 ### v4.5.7
 
@@ -437,19 +446,16 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 
 ### 部署失败自动回滚
 
-任意步骤失败后，脚本自动回滚已执行的变更：
-- 停止服务
-- 删除安装的软件包
-- 删除配置文件和证书
-- 恢复原始 sysctl 配置
-- 清理 Nginx 配置
+安装报错或收到 INT、TERM、HUP 信号后，脚本会在释放安装锁前恢复已备份的 Xray 配置、证书、订阅、Nginx 订阅配置、管理脚本和系统调优文件，并尝试恢复原有服务状态。恢复文件失败时会打印保留的备份目录，该目录含敏感信息。
+
+软件包升级、已有 Xray 的二进制版本、已加载的内核参数、防火墙规则和用户确认替换的 Swap 不保证还原。断电或 SIGKILL 会阻止清理逻辑运行。请在覆盖安装前保留独立备份。
 
 ### 常见问题
 
 **密钥生成失败**
 ```
 确保 xray 正确安装：xray version；xray x25519
-脚本内置 5 种兜底模式，包括 OpenSSL 本地生成。
+请检查 OpenSSL 是否支持 X25519，排查时避免分享密钥输出。
 ```
 
 **Nginx 启动失败**
@@ -493,8 +499,8 @@ nginx -t                                  # Nginx 配置测试
 | Xray 配置 | `/usr/local/etc/xray/config.json` |
 | Xray 证书 | `/etc/xray/server.crt` / `/etc/xray/server.key` |
 | Xray 程序 | `/usr/local/bin/xray` |
-| Clash 订阅文件 | `/usr/share/nginx/html/clash.yaml`（或 `/var/www/html/`） |
-| VLESS 通用订阅 | `/usr/share/nginx/html/nodes.txt`（原始）+ `nodes_base64.txt`（base64） |
+| Clash 订阅文件 | `/var/lib/xray-proxy/subscriptions/clash.yaml` |
+| VLESS 通用订阅 | `/var/lib/xray-proxy/subscriptions/nodes.txt`（原始）+ `nodes_base64.txt`（base64） |
 | Nginx 配置 | `/etc/nginx/conf.d/proxy-sub.conf`（Alpine 为 `/etc/nginx/http.d/proxy-sub.conf`） |
 | 管理脚本 | `/usr/local/bin/proxy-manager` |
 | 管理脚本参数 | `/etc/proxy-manager.env` |
@@ -507,6 +513,17 @@ nginx -t                                  # Nginx 配置测试
 ```bash
 proxy-manager uninstall
 ```
+
+## 本地测试
+
+在 Linux 上以普通用户运行。需要 Bash、Python 3.9+、jq、OpenSSL 和常用命令行工具。安装 Nginx 后还会在本机回环端口测试真实 HTTP 响应。
+
+```bash
+bash -n install.sh
+python3 tests/test_install.py
+```
+
+测试将系统路径重定向到临时目录，模拟软件包安装、网络下载、服务管理和 Xray。真实部署前请另行备份现有配置。
 
 ## 免责声明
 

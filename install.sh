@@ -4,8 +4,9 @@ set -e -o pipefail
 export LC_ALL=C
 
 # ============================================
-# Xray Proxy Install Script v4.5.7
+# Xray Proxy Install Script v4.5.8
 # Protocol: VLESS + Reality + Vision + Fragment（Fragment 在客户端订阅侧生效）
+# v4.5.8: 覆盖安装失败恢复受管文件与服务，隔离订阅目录，健康检查失败返回非零
 # v4.5.7: 并发锁改 PID+starttime 双字段判定（免疫 PID 复用与僵尸进程误判，兼容 bash <(curl) 形态）、
 #       非交互 stdin 自动转无人值守模式（防 curl|bash 管道执行吞脚本字节）、dest 兜底保留原端口且
 #       DEST_FALLBACKS 统一为 3 字段格式、Swap 创建逻辑抽函数并仅全新创建时加回滚项、
@@ -46,7 +47,7 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 # 单一版本源：改这里即可同步 install.sh 头部注释与 proxy-manager 输出
-SCRIPT_VERSION="v4.5.7"
+SCRIPT_VERSION="v4.5.8"
 
 # 非交互模式支持
 AUTO_YES=0
@@ -90,29 +91,97 @@ step() {
 # ============================================
 # 回滚机制
 # ============================================
-ROLLBACK_LOG=()
+[[ $EUID -eq 0 ]] || error "请使用 root 权限运行此脚本"
 DEPLOY_SUCCESS=0
-ROLLED_BACK=0
+WORK_DIR=""
+SAVED_FILES=()
+XRAY_TOUCHED=0
+NGINX_TOUCHED=0
+XRAY_FRESH_INSTALL=0
+SYSCTL_CHANGED=0
+SWAP_CREATED=0
+FSTAB_ADDED=0
+KEEP_BACKUPS=0
+CERT_DIR_OWNER=""
+
+# 先备份，后改动。只登记已成功备份的文件，缺失项回滚时仅移除新文件。
+# cp -a 同时保存属主、权限和符号链接本身。备份目录仅 root 可访问。
+save_files() {
+    local path
+    for path in "$@"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            [[ -f "$path" || -L "$path" ]] || error "路径不是普通文件: $path"
+            mkdir -p "$WORK_DIR/backup${path%/*}"
+            cp -a "$path" "$WORK_DIR/backup$path" || error "备份失败，停止部署: $path"
+        fi
+    done
+    SAVED_FILES+=("$@")
+}
+
+# 写入前移除旧目录项，避免沿符号链接或硬链接覆盖其他文件。
+prepare_files() {
+    local path
+    for path in "$@"; do
+        [[ ! -L "$path" ]] || error "拒绝覆盖符号链接: $path"
+    done
+    save_files "$@"
+    rm -f -- "$@"
+}
+
+restore_files() {
+    local path copy
+    for path in "${SAVED_FILES[@]}"; do
+        copy="$WORK_DIR/backup$path"
+        if ! rm -f -- "$path" || { [[ -e "$copy" || -L "$copy" ]] && ! cp -a "$copy" "$path"; }; then
+            KEEP_BACKUPS=1
+            warn "无法还原 $path"
+        fi
+    done
+}
 
 rollback() {
-    # 幂等保护：INT/TERM trap 与 EXIT trap 可能先后触发，防止回滚栈执行两遍
-    if [ "$DEPLOY_SUCCESS" -eq 1 ] || [ "$ROLLED_BACK" -eq 1 ]; then
-        return
+    if (( ! SWAP_CREATED && ! XRAY_TOUCHED && ! NGINX_TOUCHED && ${#SAVED_FILES[@]} == 0 )); then
+        return 0
     fi
-    ROLLED_BACK=1
-    # 回滚栈为空（并发锁冲突、参数校验等早期失败）时静默退出，不打印空转提示
-    if [ ${#ROLLBACK_LOG[@]} -eq 0 ]; then
-        exit 1
+    warn "部署中止，正在恢复原有配置..."
+    if (( XRAY_TOUCHED )); then
+        service_manage stop xray 2>/dev/null || true
+        if (( XRAY_FRESH_INSTALL )); then
+            # 复用安装时已下载的脚本，断网后仍可尝试卸载。
+            bash "$WORK_DIR/install-release.sh" remove || warn "Xray 卸载失败，请手动检查"
+        fi
     fi
-    echo ""
-    echo -e "${RED}[ERROR]${NC} 部署失败，开始回滚..."
-    # 安全约束：ROLLBACK_LOG 中的命令必须是硬编码字符串，禁止拼接外部输入（如用户输入的路径/域名），
-    # 否则 eval 会执行注入代码。所有 add_rollback 调用都应使用单引号包裹字面量。
-    for step in "${ROLLBACK_LOG[@]}"; do
-        eval "$step" 2>/dev/null || true
-    done
-    echo -e "${YELLOW}回滚完成，请检查错误日志${NC}"
-    exit 1
+    if (( NGINX_TOUCHED && ! NGINX_WAS_RUNNING )); then
+        service_manage stop nginx 2>/dev/null || true
+    fi
+    restore_files
+    if [[ -n "$CERT_DIR_OWNER" ]]; then
+        if ! chown "$CERT_DIR_OWNER" /etc/xray || ! chmod "$CERT_DIR_MODE" /etc/xray; then
+            warn "证书目录权限恢复失败"
+        fi
+    fi
+    if (( SYSCTL_CHANGED )); then
+        sysctl --system >/dev/null 2>&1 || warn "请检查 sysctl 参数"
+    fi
+    if command -v systemctl &>/dev/null && (( XRAY_TOUCHED || NGINX_TOUCHED )); then
+        systemctl daemon-reload 2>/dev/null || warn "systemd 配置重载失败"
+    fi
+    if (( XRAY_TOUCHED && XRAY_WAS_RUNNING )); then
+        service_manage start xray || warn "原 Xray 服务恢复失败，请检查日志"
+    fi
+    if (( NGINX_TOUCHED && NGINX_WAS_RUNNING )); then
+        service_manage restart nginx || warn "原 Nginx 服务恢复失败，请检查日志"
+    fi
+    if (( SWAP_CREATED )); then
+        if ! grep -qE '^/swapfile[[:space:]]' /proc/swaps || swapoff /swapfile; then
+            rm -f /swapfile
+            if (( FSTAB_ADDED )); then
+                sed -i '\|^/swapfile none swap sw,nofail 0 0$|d' /etc/fstab
+            fi
+        else
+            warn "Swap 仍在使用，已保留 /swapfile"
+        fi
+    fi
 }
 
 # 从 /proc/<pid>/stat 安全提取字段。
@@ -142,27 +211,28 @@ release_lock() {
     return 0
 }
 
-# EXIT/INT/TERM 统一走 release_lock + rollback：
-# 部署中途 Ctrl+C / kill 时同样回滚并释放锁，避免留下"服务已停、依赖装了一半"的脏状态
-trap 'release_lock; rollback' EXIT INT TERM
-
-add_rollback() {
-    ROLLBACK_LOG=("$1" "${ROLLBACK_LOG[@]}")
-}
-
-# 回滚时卸载 Xray（仅全新安装场景）：先下载官方卸载脚本到临时文件，校验非空后执行。
-# 封装为函数，回滚栈只存函数名，避免原先 700 字符多层转义的 eval 长字符串
-rollback_uninstall_xray() {
-    local rb_tmp
-    rb_tmp=$(mktemp 2>/dev/null || echo "/tmp/xray-rb.$$.sh")
-    if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "${XRAY_INSTALL_URL}" -o "$rb_tmp" 2>/dev/null && [ -s "$rb_tmp" ]; then
-        # 用 bash tmpfile remove（不带 @）：file 成为 $0，remove 成为 $1，避免 bash -c 嵌套引号地狱
-        bash "$rb_tmp" remove 2>/dev/null || echo "[WARN] Xray 回滚卸载脚本执行失败，请手动清理"
-    else
-        echo "[WARN] 无法下载 Xray 卸载脚本（GitHub 不可达），请手动执行: bash -c \"\$(curl -fsSL ${XRAY_INSTALL_URL})\" @ remove"
+# 仅 EXIT 执行清理，整个恢复期间持有锁。保留失败状态，防止管道传输中断后误报成功。
+finish_install() {
+    local status=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    set +e
+    if (( ! DEPLOY_SUCCESS )); then
+        (( status != 0 )) || status=1
+        rollback
     fi
-    rm -f "$rb_tmp"
+    if (( KEEP_BACKUPS )); then
+        warn "请从 $WORK_DIR/backup 手动恢复并妥善清理备份"
+    elif [[ -n "$WORK_DIR" ]]; then
+        rm -rf -- "$WORK_DIR"
+    fi
+    release_lock
+    exit "$status"
 }
+trap finish_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # 并发保护：防止多个实例同时运行互相干扰
 # 锁格式: "xlock <pid> <starttime>"（空格分隔单行）
@@ -224,6 +294,7 @@ if ! ( set -o noclobber; printf '%s %s %s\n' "$LOCK_FORMAT" "$$" "$MY_STARTTIME"
 fi
 # 锁文件仅属主可读写，防止其他本地用户伪造锁造成 DoS
 chmod 600 "$LOCK_FILE" 2>/dev/null || true
+WORK_DIR=$(mktemp -d) || error "无法创建私有临时目录"
 
 # ============================================
 # 部署参数（单一事实源：端口/域名/节点名全部由此派生）
@@ -398,7 +469,8 @@ service_manage() {
             status)  rc-service "$service" status ;;
         esac
     else
-        error "未找到服务管理器"
+        warn "未找到服务管理器"
+        return 1
     fi
 }
 
@@ -412,14 +484,19 @@ is_service_active() {
     fi
 }
 
+# /proc/net/tcp 的第 4 列 0A 表示 LISTEN。可在尚未安装 ss/netstat 的最小系统上运行。
 check_port() {
-    local port=$1
-    if command -v ss &>/dev/null; then
-        ss -tlnp | grep -q ":${port} "
-    elif command -v netstat &>/dev/null; then
-        netstat -tlnp 2>/dev/null | grep -q ":${port} "
+    local port=$1 table
+    local tables=()
+    for table in /proc/net/tcp /proc/net/tcp6; do
+        [[ -r "$table" ]] && tables+=("$table")
+    done
+    if (( ${#tables[@]} )); then
+        awk -v p="$(printf ':%04X' "$port")" '$4 == "0A" && $2 ~ (p "$") { found=1 } END { exit !found }' "${tables[@]}"
+    elif command -v ss &>/dev/null; then
+        ss -ltn | grep ":$port " >/dev/null
     else
-        false
+        netstat -ltn 2>/dev/null | grep ":$port " >/dev/null
     fi
 }
 
@@ -446,8 +523,9 @@ setup_swapfile() {
     fi
     # 仅在 swap 实际启用成功时才写入 fstab，避免每次开机产生挂载失败日志；
     # 锚定行首匹配，避免误判其他包含 /swapfile 子串的挂载点
-    if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
+    if ! grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
         echo '/swapfile none swap sw,nofail 0 0' >> /etc/fstab
+        FSTAB_ADDED=1
     fi
     return 0
 }
@@ -461,8 +539,11 @@ extract_ip() {
 # ============================================
 # 0. 系统检测与权限检查（预检）
 # ============================================
-[[ $EUID -ne 0 ]] && error "请使用 root 权限运行此脚本"
 detect_distro
+command -v curl &>/dev/null || error "获取公网 IP 需要 curl，请先安装 curl"
+if ! command -v systemctl &>/dev/null && ! command -v rc-service &>/dev/null && ! command -v service &>/dev/null; then
+    error "未找到服务管理器"
+fi
 
 # ============================================
 # 1. 获取服务器公网 IP
@@ -534,7 +615,9 @@ else
             warn "根分区剩余空间不足 (${AVAIL_MB} MB < $((SWAP_SIZE_MB + 200)) MB)，Swap 创建可能失败"
         fi
 
-        if [ -f /swapfile ]; then
+        if [[ -L /swapfile ]]; then
+            warn "检测到 /swapfile 为符号链接，跳过 Swap 配置"
+        elif [ -f /swapfile ]; then
             warn "检测到已存在 /swapfile"
             SWAP_CUR_SIZE=$(du -h /swapfile 2>/dev/null | awk '{print $1}')
             echo -e "当前大小: ${SWAP_CUR_SIZE}"
@@ -554,7 +637,9 @@ else
             else
                 # 用户已确认替换旧 Swap：旧文件无法复原，回滚时保留新文件是损失最小的终态，
                 # 因此重建场景不加回滚项（仅全新创建才回滚，见下方分支）
-                swapoff /swapfile 2>/dev/null || true
+                if grep -qE '^/swapfile[[:space:]]' /proc/swaps && ! swapoff /swapfile; then
+                    error "无法停用现有 Swap，已保留原文件"
+                fi
                 rm -f /swapfile
                 log "创建 ${SWAP_SIZE_MB} MB Swap 文件..."
                 if create_swapfile "$SWAP_SIZE_MB"; then
@@ -567,14 +652,9 @@ else
             fi
         else
             log "创建 ${SWAP_SIZE_MB} MB Swap 文件..."
+            SWAP_CREATED=1
             if create_swapfile "$SWAP_SIZE_MB"; then
                 setup_swapfile
-                # 仅全新创建的 Swap 加回滚项（撤销本脚本的系统级改动）；
-                # 已存在的用户 Swap 不在回滚范围内。
-                # 注意 sed 备选地址分隔符必须带前导反斜杠（\|re|d）
-                if [ "$SWAP_OK" -eq 1 ]; then
-                    add_rollback "swapoff /swapfile 2>/dev/null || true; rm -f /swapfile; sed -i '\\|^/swapfile |d' /etc/fstab 2>/dev/null || true"
-                fi
             else
                 warn "Swap 文件创建失败（文件系统/容器可能不支持），跳过 Swap 继续部署"
                 rm -f /swapfile
@@ -598,87 +678,38 @@ fi
 # ============================================
 step "环境检查与端口冲突检测"
 
-# 覆盖安装检测：备份旧配置，回滚时还原而不是卸载用户原有环境
+# 不按进程名终止服务。下载和安装依赖期间保持原服务在线。
 XRAY_PREINSTALLED=0
-PREV_CONFIG_BACKUP=""
-if command -v xray &>/dev/null && [ -f /usr/local/etc/xray/config.json ]; then
+XRAY_WAS_RUNNING=0
+NGINX_WAS_RUNNING=0
+is_service_active xray 2>/dev/null && XRAY_WAS_RUNNING=1
+is_service_active nginx 2>/dev/null && NGINX_WAS_RUNNING=1
+if command -v xray &>/dev/null || (( XRAY_WAS_RUNNING )) || [[ -e /usr/local/etc/xray/config.json ]]; then
     XRAY_PREINSTALLED=1
-    warn "检测到已安装 Xray，将进行覆盖安装（原配置已备份，部署失败时自动还原）"
-    PREV_CONFIG_BACKUP="/usr/local/etc/xray/config.json.prevbak"
-    cp -f /usr/local/etc/xray/config.json "$PREV_CONFIG_BACKUP" 2>/dev/null || PREV_CONFIG_BACKUP=""
-    # 备份文件含 UUID / privateKey，权限与原文件保持一致，防止备份扩大密钥暴露面
-    [ -n "$PREV_CONFIG_BACKUP" ] && chmod 600 "$PREV_CONFIG_BACKUP" 2>/dev/null || true
-    if [ -f /etc/xray/server.crt ]; then
-        cp -f /etc/xray/server.crt /etc/xray/server.crt.prevbak 2>/dev/null || true
-        chmod 644 /etc/xray/server.crt.prevbak 2>/dev/null || true
-    fi
-    if [ -f /etc/xray/server.key ]; then
-        cp -f /etc/xray/server.key /etc/xray/server.key.prevbak 2>/dev/null || true
-        chmod 600 /etc/xray/server.key.prevbak 2>/dev/null || true
-    fi
-    service_manage stop xray 2>/dev/null || true
-    sleep 1
-    # 精确匹配进程名，避免误杀命令行中包含 xray 的无关进程
-    pkill -x xray 2>/dev/null || true
+    warn "检测到已有 Xray，覆盖前将备份配置"
 fi
-
-# 只处理部署前确实在运行的 Web 服务，并记录清单：
-# 1) 失败回滚时逐一恢复启动（回滚栈后进先出，此处在端口检测之后执行，恢复的是原始环境）
-# 2) 端口检测通过后，恢复与本脚本无冲突的非 nginx 服务
-# （nginx 由本脚本接管配置，不在这里恢复，后续步骤统一启动）
-WEB_SVCS_WERE_RUNNING=()
-for _svc in nginx openresty apache2 httpd caddy; do
-    if command -v "$_svc" &>/dev/null && is_service_active "$_svc" 2>/dev/null; then
-        WEB_SVCS_WERE_RUNNING+=("$_svc")
-        service_manage stop "$_svc" 2>/dev/null || true
-        add_rollback "service_manage start $_svc 2>/dev/null || true"
-    fi
+NGINX_CONFIGS=(
+    /etc/nginx/conf.d/proxy-sub.conf /etc/nginx/http.d/proxy-sub.conf
+    /etc/nginx/sites-enabled/proxy-sub /etc/nginx/sites-enabled/proxy-sub-secure
+    /etc/nginx/sites-available/proxy-sub /etc/nginx/sites-available/proxy-sub-secure
+)
+HAS_OLD_SUB=0
+for conf in "${NGINX_CONFIGS[@]}"; do
+    if [[ -f "$conf" ]]; then HAS_OLD_SUB=1; fi
 done
-sleep 1
-# 精确匹配进程名（pkill -f 宽匹配可能误杀无关进程）
-pkill -x nginx 2>/dev/null || true
-pkill -x openresty 2>/dev/null || true
-pkill -x apache2 2>/dev/null || true
-pkill -x httpd 2>/dev/null || true
-
-# 清理本脚本生成的旧 Nginx 配置残留
-rm -f /etc/nginx/sites-enabled/proxy-sub-secure 2>/dev/null || true
-rm -f /etc/nginx/sites-available/proxy-sub-secure 2>/dev/null || true
-rm -f /etc/nginx/sites-enabled/proxy-sub 2>/dev/null || true
-rm -f /etc/nginx/conf.d/proxy-sub.conf 2>/dev/null || true
-rm -f /etc/nginx/http.d/proxy-sub.conf 2>/dev/null || true
-if [ -d /etc/nginx/sites-enabled ]; then
-    for link in /etc/nginx/sites-enabled/*; do
-        # 悬空符号链接（-L 为真且 -e 为假）必须先删除，否则 nginx include 报 emerg 导致 nginx -t 失败
-        if [ -L "$link" ] && [ ! -e "$link" ]; then
-            rm -f "$link"
+if check_port "$SUB_PORT" && ! (( NGINX_WAS_RUNNING && HAS_OLD_SUB )); then
+    error "订阅端口 $SUB_PORT 已被占用，请先处理端口冲突"
+fi
+check_proxy_ports() {
+    local port
+    for port in "${PROXY_PORTS[@]}"; do
+        if check_port "$port"; then
+            error "端口 $port 已被占用，请先处理端口冲突（不会终止其他服务）"
         fi
     done
-fi
-
-# 端口冲突检测（放在清理旧服务之后，避免重复部署时对自己的服务误报）
-PORT_CONFLICT=0
-for port in "${PROXY_PORTS[@]}" "$SUB_PORT"; do
-    if check_port "$port"; then
-        warn "端口 ${port} 已被占用"
-        PORT_CONFLICT=1
-    fi
-done
-
-if [ "$PORT_CONFLICT" -eq 1 ] && [ "$AUTO_YES" -eq 0 ]; then
-    echo -e "${YELLOW}检测到端口冲突，是否继续？${NC}"
-    read -r -p "请选择 [y/n]: " CONTINUE || CONTINUE=""
-    CONTINUE=${CONTINUE:-n}
-    [[ "$CONTINUE" != "y" && "$CONTINUE" != "Y" ]] && error "部署已取消"
-fi
-
-# 端口检测已通过，恢复与本脚本无冲突的非 nginx Web 服务
-# （若用户选择在端口冲突下继续，后续服务启动失败会触发回滚，回滚栈会再次尝试恢复）
-for _svc in "${WEB_SVCS_WERE_RUNNING[@]}"; do
-    if [ "$_svc" != "nginx" ]; then
-        service_manage start "$_svc" 2>/dev/null || true
-    fi
-done
+}
+# 已有 Xray 可能正在使用这些端口，延后至停服后检查。
+if (( ! XRAY_WAS_RUNNING )); then check_proxy_ports; fi
 
 # ============================================
 # 4. 系统更新与依赖安装
@@ -711,15 +742,14 @@ else
 fi
 
 log "安装依赖..."
-case "$PKG_MANAGER" in
-    apt)    ESSENTIALS=(curl unzip jq openssl nginx); OPTIONAL=(haveged) ;;
-    dnf|yum)
-        if [[ "$DISTRO_ID" =~ ^(centos|rhel|almalinux|rocky|anolis|alinux|openEuler|euleros|virtuozzo|ol)$ ]]; then
-            $PKG_MANAGER install -y -q epel-release 2>/dev/null || true
-        fi
-        ESSENTIALS=(curl unzip jq openssl nginx); OPTIONAL=(haveged) ;;
-    *)      ESSENTIALS=(curl unzip jq openssl nginx); OPTIONAL=(haveged) ;;
-esac
+# 部分包管理器安装 nginx 后会立即启动服务。
+if (( ! NGINX_WAS_RUNNING )); then NGINX_TOUCHED=1; fi
+if [[ "$PKG_MANAGER" =~ ^(dnf|yum)$ && "$DISTRO_ID" =~ ^(centos|rhel|almalinux|rocky|anolis|alinux|openeuler|euleros|virtuozzo|ol)$ ]]; then
+    "$PKG_MANAGER" install -y -q epel-release 2>/dev/null || true
+fi
+ESSENTIALS=(curl unzip jq openssl nginx)
+command -v cmp &>/dev/null || ESSENTIALS+=(diffutils)
+OPTIONAL=(haveged)
 install_packages "${ESSENTIALS[@]}"
 # 可选包：安装失败不中断部署
 for pkg in "${OPTIONAL[@]}"; do
@@ -776,8 +806,8 @@ else
     log "带宽: ${BANDWIDTH_MBPS} Mbps → TCP 缓冲区: ${TCP_BUF_MB} MB, 连接队列: ${QUEUE_SIZE}"
 fi
 
-# 本脚本只新增 /etc/sysctl.d/99-proxy-optimized.conf，不改动 /etc/sysctl.conf，无需备份
-add_rollback "rm -f /etc/sysctl.d/99-proxy-optimized.conf; sysctl --system >/dev/null 2>&1 || true"
+prepare_files /etc/sysctl.d/99-proxy-optimized.conf
+SYSCTL_CHANGED=1
 
 cat > /etc/sysctl.d/99-proxy-optimized.conf << 'SYSCTL'
 # ============================================
@@ -885,6 +915,7 @@ fi
 # 配置文件描述符限制（注意：仅对 PAM 登录会话生效，systemd 服务通过 override 配置）
 log "配置文件描述符限制..."
 mkdir -p /etc/security/limits.d
+prepare_files /etc/security/limits.d/99-proxy.conf
 cat > /etc/security/limits.d/99-proxy.conf << 'LIMITS'
 # 代理服务器文件描述符限制 (1G内存适配)
 # 注意: systemd 服务的限制通过 /etc/systemd/system/*.service.d/limits.conf 配置
@@ -897,7 +928,6 @@ root hard nofile 131072
 root soft nproc 32768
 root hard nproc 32768
 LIMITS
-add_rollback "rm -f /etc/security/limits.d/99-proxy.conf"
 
 log "网络优化完成"
 
@@ -905,45 +935,33 @@ log "网络优化完成"
 # 6. 安装 Xray-core
 # ============================================
 step "安装 Xray-core"
-# 优先安装固定版本（可复现）；失败时回退到最新版
-# 注意：不能直接 bash -c "$(curl ...)" —— curl 失败时输出为空，bash -c "" 返回 0，
-# 会被误判为安装成功，回退到最新版的逻辑永远不会触发。
-# 必须先下载到临时文件，校验非空后再执行。
-# 用 bash tmpfile install（不带 @）：file 成为 $0，install 成为 $1。
-# install-release.sh 只用 $0 做错误消息前缀，不依赖 $0 做功能性逻辑（官方用 @ 占位也证明此点）。
-XRAY_INSTALLER_TMP=$(mktemp 2>/dev/null || echo "/tmp/xray-install.$$.sh")
-if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "$XRAY_INSTALL_URL" -o "$XRAY_INSTALLER_TMP" && [ -s "$XRAY_INSTALLER_TMP" ]; then
-    if ! bash "$XRAY_INSTALLER_TMP" install --version "${XRAY_VERSION}"; then
-        warn "指定版本 ${XRAY_VERSION} 安装失败，回退到最新版本..."
-        bash "$XRAY_INSTALLER_TMP" install || { rm -f "$XRAY_INSTALLER_TMP"; error "Xray 安装失败，请检查网络或手动安装"; }
-    fi
-else
-    rm -f "$XRAY_INSTALLER_TMP"
+XRAY_INSTALLER_TMP="$WORK_DIR/install-release.sh"
+if ! curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+        "$XRAY_INSTALL_URL" -o "$XRAY_INSTALLER_TMP" || [[ ! -s "$XRAY_INSTALLER_TMP" ]]; then
     error "无法下载 Xray 安装脚本，请检查网络连接（GitHub: ${XRAY_INSTALL_URL}）"
 fi
-rm -f "$XRAY_INSTALLER_TMP"
-command -v xray &>/dev/null || error "Xray 安装失败，请检查网络或手动安装"
-# 打印实际安装版本，便于排查（XHTTP 需 Xray ≥ v24.9，固定版本 v26.3.27 已满足）
-log "已安装: $(xray version 2>/dev/null | head -1)"
-# 回滚策略：覆盖安装时还原旧配置；全新安装时才卸载
-if [ "$XRAY_PREINSTALLED" -eq 1 ]; then
-    if [ -n "$PREV_CONFIG_BACKUP" ]; then
-        add_rollback "cp -f '$PREV_CONFIG_BACKUP' /usr/local/etc/xray/config.json 2>/dev/null || true; rm -f '$PREV_CONFIG_BACKUP'; [ -f /etc/xray/server.crt.prevbak ] && mv -f /etc/xray/server.crt.prevbak /etc/xray/server.crt; [ -f /etc/xray/server.key.prevbak ] && mv -f /etc/xray/server.key.prevbak /etc/xray/server.key; service_manage restart xray 2>/dev/null || true"
-    else
-        add_rollback "service_manage restart xray 2>/dev/null || true"
-    fi
-else
-    # 回滚时 Xray 卸载：GitHub 不可达时无法在线卸载，只能 warn 提示用户手动清理
-    add_rollback "rollback_uninstall_xray"
-fi
+bash -n "$XRAY_INSTALLER_TMP" || error "Xray 安装脚本不完整"
 
-# Xray 安装脚本会自动启动服务，先停止它，等待我们生成配置后再启动
-service_manage stop xray 2>/dev/null || true
-sleep 1
-# 兜底：确保没有残留的 xray 进程占用端口
-# 锚定完整路径开头，避免误杀命令行中仅包含该路径的无关进程（如编辑器打开同路径文件）
-pkill -f "^/usr/local/bin/xray" 2>/dev/null || true
-sleep 1
+# 官方安装器也可能写 config.json，须在调用前备份。旧服务只通过服务管理器停止。
+[[ ! -L /usr/local/etc/xray/config.json ]] || error "拒绝覆盖符号链接 config.json"
+save_files /usr/local/etc/xray/config.json
+XRAY_TOUCHED=1
+if (( XRAY_WAS_RUNNING )); then
+    service_manage stop xray || error "原 Xray 服务无法停止"
+fi
+check_proxy_ports
+if ! bash "$XRAY_INSTALLER_TMP" install --version "$XRAY_VERSION"; then
+    warn "指定版本 ${XRAY_VERSION} 安装失败，回退到最新版本..."
+    bash "$XRAY_INSTALLER_TMP" install || error "Xray 安装失败，请检查网络或手动安装"
+fi
+if (( ! XRAY_PREINSTALLED )); then XRAY_FRESH_INSTALL=1; fi
+command -v xray &>/dev/null || error "Xray 安装失败，请检查网络或手动安装"
+log "已安装: $(xray version 2>/dev/null | head -1)"
+
+# 官方脚本可能自动启动服务，生成配置前先停止。
+if is_service_active xray; then
+    service_manage stop xray || error "无法停止 Xray 服务"
+fi
 
 # ============================================
 # 7. 生成配置参数
@@ -964,73 +982,43 @@ PRIVATE_KEY=""
 PUBLIC_KEY=""
 KEYS=$(xray x25519 2>&1 || true)
 
-# 模式1: "Private key: xxx" / "PrivateKey: xxx" / "私钥: xxx"
-# 注意：$(...) 内管道必须以 || true 收尾，否则 grep 无匹配(返回 1) 在
-# set -e + pipefail 下会导致脚本无任何报错静默退出并触发回滚
-if [ -z "$PRIVATE_KEY" ]; then
-    PRIVATE_KEY=$(echo "$KEYS" | grep -iE '(private|私钥).*(key|密钥)' | sed -n 's/.*:[[:space:]]*//p' | tr -d '\r' | tr -d '[:space:]' | head -1 || true)
-fi
-if [ -z "$PUBLIC_KEY" ]; then
-    PUBLIC_KEY=$(echo "$KEYS" | grep -iE '(public|公钥).*(key|密钥)' | sed -n 's/.*:[[:space:]]*//p' | tr -d '\r' | tr -d '[:space:]' | head -1 || true)
-fi
+# 明确匹配字段名。新版可能使用 Password 或 Password (PublicKey)，不可把第一个
+# Base64 串当作公钥（它通常是私钥），也不要把原始命令输出写入日志。
+valid_key_pair() {
+    [[ "$PRIVATE_KEY" =~ ^[A-Za-z0-9_-]{43}$ && "$PUBLIC_KEY" =~ ^[A-Za-z0-9_-]{43}$ && "$PRIVATE_KEY" != "$PUBLIC_KEY" ]]
+}
 
-# 模式2: JSON 输出 {"privateKey":"xxx","publicKey":"xxx"}
-if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
-    JSON_KEYS=$(echo "$KEYS" | grep -oE '\{[^}]*"privateKey"[^}]*\}' || true)
-    if [ -n "$JSON_KEYS" ] && command -v jq &>/dev/null; then
-        PRIVATE_KEY=$(echo "$JSON_KEYS" | jq -r '.privateKey // empty' 2>/dev/null || true)
-        PUBLIC_KEY=$(echo "$JSON_KEYS" | jq -r '.publicKey // empty' 2>/dev/null || true)
+if [[ "$KEYS" == *'"privateKey"'* ]]; then
+    PRIVATE_KEY=$(jq -r '.privateKey // empty' <<< "$KEYS" 2>/dev/null || true)
+    PUBLIC_KEY=$(jq -r '.publicKey // .password // empty' <<< "$KEYS" 2>/dev/null || true)
+else
+    while IFS=: read -r label value; do
+        label=${label//[[:space:]]/}
+        value=${value//[[:space:]]/}
+        case "${label,,}" in
+            privatekey|私钥) PRIVATE_KEY="$value" ;;
+            publickey|password|password\(publickey\)|公钥) PUBLIC_KEY="$value" ;;
+        esac
+    done <<< "$KEYS"
+fi
+if ! valid_key_pair; then
+    # 旧版无标签时只接受严格的两行密钥，拒绝从错误信息中猜测字段。
+    mapfile -t raw_keys <<< "$KEYS"
+    if (( ${#raw_keys[@]} == 2 )); then
+        PRIVATE_KEY="${raw_keys[0]}"
+        PUBLIC_KEY="${raw_keys[1]}"
     fi
 fi
-
-# 模式3: 逐行解析，找看起来像 base64 密钥的字符串（43-44字符，base64字符集）
-if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
-    # Xray 密钥为 base64url 编码，字符集必须包含 - 和 _
-    B64_KEYS=$(echo "$KEYS" | grep -oE '[A-Za-z0-9+/_-]{42,45}={0,2}' | head -2 || true)
-    if [ -n "$B64_KEYS" ]; then
-        KEY_COUNT=$(echo "$B64_KEYS" | wc -l)
-        if [ "$KEY_COUNT" -ge 2 ]; then
-            PRIVATE_KEY=$(echo "$B64_KEYS" | sed -n '1p')
-            PUBLIC_KEY=$(echo "$B64_KEYS" | sed -n '2p')
-        fi
-    fi
+if ! valid_key_pair; then
+    warn "无法识别 xray x25519 输出，尝试 OpenSSL"
+    # RFC 8410 的 DER 编码末尾为 32 字节密钥，转换为无填充 base64url。
+    openssl genpkey -algorithm x25519 -outform DER -out "$WORK_DIR/key.der" 2>/dev/null \
+        || error "X25519 密钥生成失败，请检查 Xray 和 OpenSSL 版本"
+    PRIVATE_KEY=$(tail -c 32 "$WORK_DIR/key.der" | base64 | tr -d '\n=' | tr '+/' '-_')
+    PUBLIC_KEY=$(openssl pkey -pubout -inform DER -in "$WORK_DIR/key.der" -outform DER 2>/dev/null \
+        | tail -c 32 | base64 | tr -d '\n=' | tr '+/' '-_')
 fi
-
-# 模式4: 使用 openssl 作为最后兜底生成 x25519 密钥
-if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
-    warn "xray x25519 提取失败，尝试 openssl 生成密钥..."
-    if command -v openssl &>/dev/null; then
-        # OpenSSL 1.1.1+ 支持 x25519；DER 格式中最后 32 字节是密钥原始值（RFC 8410）
-        # 注意：Xray 使用 base64url 无填充格式，需去掉 '=' 并将 '+/' 转为 '-_'
-        TMP_PRIV_DER=$(openssl genpkey -algorithm x25519 -outform DER 2>/dev/null | base64 | tr -d '\n' || true)
-        if [ -n "$TMP_PRIV_DER" ]; then
-            PRIVATE_KEY=$(echo "$TMP_PRIV_DER" | base64 -d 2>/dev/null | tail -c 32 | base64 | tr -d '\n=' | tr '+/' '-_' || true)
-            PUBLIC_KEY=$(echo "$TMP_PRIV_DER" | base64 -d 2>/dev/null | openssl pkey -pubout -inform DER -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\n=' | tr '+/' '-_' || true)
-        fi
-        # 如果 openssl x25519 不支持，尝试直接解析 xray 纯文本输出（无 key: 标签格式）
-        if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
-            PRIVATE_KEY=$(echo "$KEYS" | grep -v '^$' | grep -v '^[[:space:]]*#' | head -1 | tr -d '\r' | tr -d '[:space:]' || true)
-            PUBLIC_KEY=$(echo "$KEYS" | grep -v '^$' | grep -v '^[[:space:]]*#' | sed -n '2p' | tr -d '\r' | tr -d '[:space:]' || true)
-        fi
-    fi
-fi
-
-# 模式5: 验证密钥有效性（X25519 密钥为 32 字节原始值，base64 编码后长度 43-44 字符）
-if [ -n "$PRIVATE_KEY" ] && [ -n "$PUBLIC_KEY" ]; then
-    PRIV_LEN=${#PRIVATE_KEY}
-    PUB_LEN=${#PUBLIC_KEY}
-    if [ "$PRIV_LEN" -lt 43 ] || [ "$PRIV_LEN" -gt 44 ] || [ "$PUB_LEN" -lt 43 ] || [ "$PUB_LEN" -gt 44 ]; then
-        warn "提取的密钥长度异常 (priv=${PRIV_LEN}, pub=${PUB_LEN})，继续尝试其他方法..."
-        PRIVATE_KEY=""
-        PUBLIC_KEY=""
-    fi
-fi
-
-if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
-    warn "xray x25519 原始输出:"
-    echo "$KEYS"
-    error "密钥生成失败，请确认 xray 版本支持 x25519（xray version 查看版本）"
-fi
+valid_key_pair || error "无效的 X25519 密钥对"
 
 SHORT_ID=$(openssl rand -hex 8 2>/dev/null || true)
 [ -z "$SHORT_ID" ] && error "Short ID 生成失败"
@@ -1248,6 +1236,8 @@ done
 XHTTP_SERVER_NAMES="${XHTTP_SERVER_NAMES%, }"
 XHTTP_DEST_DOMAIN="${REALITY_CDNS[0]%%|*}"
 
+rm -f /usr/local/etc/xray/config.json
+(umask 077; : > /usr/local/etc/xray/config.json)
 cat > /usr/local/etc/xray/config.json << EOF
 {
     "log": {
@@ -1378,7 +1368,6 @@ if [ "$XRAY_USER" != "root" ]; then
 else
     chmod 600 /usr/local/etc/xray/config.json
 fi
-add_rollback "rm -f /usr/local/etc/xray/config.json"
 
 # JSON 合法性即时校验；语义预检（xray run -test）移到证书生成之后，
 # 因为 test 会真实加载 TLS 入站引用的 /etc/xray/server.crt
@@ -1388,7 +1377,11 @@ jq empty /usr/local/etc/xray/config.json 2>/dev/null || error "config.json 不�
 # 9. 生成自签名证书
 # ============================================
 step "生成自签名证书"
+[[ ! -L /etc/xray ]] || error "拒绝覆盖证书目录符号链接"
 mkdir -p /etc/xray
+CERT_DIR_MODE=$(stat -c '%a' /etc/xray)
+CERT_DIR_OWNER=$(stat -c '%u:%g' /etc/xray)
+prepare_files /etc/xray/server.crt /etc/xray/server.key
 # 证书 SAN 覆盖所有伪装域名，TLS/XHTTP 节点任意 SNI 均匹配
 # CN 和 SAN 首项动态取首个伪装域名，避免残留旧版硬编码
 CERT_CN="${REALITY_CDNS[0]%%|*}"
@@ -1417,22 +1410,20 @@ chmod 644 /etc/xray/server.crt
 if [ "$XRAY_USER" = "root" ]; then
     chmod 600 /etc/xray/server.key
 else
-    if chown "$XRAY_USER:$XRAY_GROUP" /etc/xray /etc/xray/server.key /etc/xray/server.crt 2>/dev/null; then
+    if chown "root:$XRAY_GROUP" /etc/xray /etc/xray/server.key /etc/xray/server.crt 2>/dev/null; then
         chmod 750 /etc/xray
         chmod 640 /etc/xray/server.key
     else
-        warn "无法设置证书属主为 ${XRAY_USER}:${XRAY_GROUP}，回退为 root:root 600"
+        warn "无法设置证书属主为 root:${XRAY_GROUP}，回退为 root:root 600"
         warn "（若 Xray 启动失败，服务启动阶段会自动重试权限修复）"
         XRAY_USER="root"
         XRAY_GROUP="root"
         chmod 600 /etc/xray/server.key
     fi
 fi
-add_rollback "rm -f /etc/xray/server.crt /etc/xray/server.key"
 
 # 配置语义预检放在证书生成之后：xray run -test 会真实加载 TLS 入站引用的证书文件
-# 预检日志用 mktemp，避免 /tmp 固定文件名的符号链接攻击面
-XRAY_TEST_LOG=$(mktemp 2>/dev/null || echo "/tmp/xray-test.$$.log")
+XRAY_TEST_LOG="$WORK_DIR/xray-test.log"
 if ! xray run -test -config /usr/local/etc/xray/config.json >"$XRAY_TEST_LOG" 2>&1; then
     cat "$XRAY_TEST_LOG"
     rm -f "$XRAY_TEST_LOG"
@@ -1446,13 +1437,20 @@ log "Xray 配置预检通过"
 # ============================================
 step "生成 Clash 订阅配置"
 
-# 确定 Nginx web 根目录（跨发行版）
-if [ -d /usr/share/nginx/html ]; then
-    WEB_ROOT="/usr/share/nginx/html"
-else
-    WEB_ROOT="/var/www/html"
+# 订阅不能放在其他站点的文档根目录。仅 Nginx 工作进程组可读两个 HTTP 响应文件。
+WEB_ROOT="/var/lib/xray-proxy/subscriptions"
+[[ ! -L /var/lib/xray-proxy && ! -L "$WEB_ROOT" ]] || error "订阅目录不能是符号链接"
+(umask 022; mkdir -p "$WEB_ROOT")
+# user 指令可指定额外的组，省略时使用该用户的主组。
+read -r NGINX_USER NGINX_GROUP < <(
+    awk -F '[[:space:];]+' '/^[[:space:]]*user[[:space:]]/ { sub(/^[[:space:]]+/, ""); print $2, $3; exit }' /etc/nginx/nginx.conf
+) || true
+if [[ -z "$NGINX_USER" ]]; then
+    NGINX_USER=$(nginx -V 2>&1 | sed -n 's/.*--user=\([^ ]*\).*/\1/p')
 fi
-mkdir -p "$WEB_ROOT"
+NGINX_GROUP=${NGINX_GROUP:-$(id -gn "${NGINX_USER:-nobody}")}
+prepare_files "$WEB_ROOT/clash.yaml" "$WEB_ROOT/nodes.txt" "$WEB_ROOT/nodes_base64.txt"
+(umask 077; touch "$WEB_ROOT/clash.yaml" "$WEB_ROOT/nodes.txt" "$WEB_ROOT/nodes_base64.txt")
 
 # 确定 Nginx 配置目录（Alpine 的 nginx 只 include /etc/nginx/http.d/，其余主流发行版为 conf.d/）
 NGINX_CONF_DIR="/etc/nginx/conf.d"
@@ -1735,7 +1733,6 @@ rules:
   - GEOIP,CN,DIRECT
   - MATCH,Proxy
 CLASHEOF
-add_rollback "rm -f '$WEB_ROOT/clash.yaml'"
 
 # ============================================
 # 生成 VLESS 通用订阅（nodes.txt）
@@ -1764,12 +1761,10 @@ done
 
 # 写入原始 vless:// 链接文件（每行一个，部分客户端直接支持）
 printf '%s' "$VLESS_LINKS" > "$WEB_ROOT/nodes.txt"
-# 同时生成 base64 编码版本（通用订阅格式，更多客户端支持）
-# 兼容 BusyBox base64（不支持 -w 0，但默认单行输出）和 GNU base64
-# 用 || 兜底，避免 set -e 在 -w 0 失败时直接退出
-printf '%s' "$VLESS_LINKS" | base64 -w 0 > "$WEB_ROOT/nodes_base64.txt" 2>/dev/null \
-    || printf '%s' "$VLESS_LINKS" | base64 | tr -d '\n' > "$WEB_ROOT/nodes_base64.txt"
-add_rollback "rm -f '$WEB_ROOT/nodes.txt' '$WEB_ROOT/nodes_base64.txt'"
+# GNU 与 BusyBox 的默认换行宽度不同，统一去掉换行。
+base64 < "$WEB_ROOT/nodes.txt" | tr -d '\n' > "$WEB_ROOT/nodes_base64.txt"
+chgrp "$NGINX_GROUP" "$WEB_ROOT/clash.yaml" "$WEB_ROOT/nodes_base64.txt"
+chmod 640 "$WEB_ROOT/clash.yaml" "$WEB_ROOT/nodes_base64.txt"
 log "VLESS 通用订阅已生成: ${WEB_ROOT}/nodes.txt"
 
 # ============================================
@@ -1780,60 +1775,41 @@ step "配置 Nginx 订阅端点"
 NGINX_CONF="$NGINX_CONF_DIR/proxy-sub.conf"
 
 # 防御性创建目录：部分发行版（如极简 Alpine）的 nginx 包不一定预创建 conf.d
-mkdir -p "$(dirname "$NGINX_CONF")"
+mkdir -p "$NGINX_CONF_DIR"
 
-# 彻底清理本脚本生成的旧配置
-rm -f /etc/nginx/sites-enabled/proxy-sub 2>/dev/null || true
-rm -f /etc/nginx/sites-enabled/proxy-sub-secure 2>/dev/null || true
-rm -f /etc/nginx/sites-available/proxy-sub 2>/dev/null || true
-rm -f /etc/nginx/sites-available/proxy-sub-secure 2>/dev/null || true
-rm -f /etc/nginx/http.d/proxy-sub.conf 2>/dev/null || true
-# 需要禁用的发行版默认 vhost（覆盖 conf.d / http.d / sites-enabled 布局）
-DEFAULT_VHOSTS=(
-    "/etc/nginx/conf.d/default.conf"
-    "/etc/nginx/sites-available/default"
-    "/etc/nginx/sites-enabled/default"
-)
-[ "$NGINX_CONF_DIR" = "/etc/nginx/http.d" ] && DEFAULT_VHOSTS=("/etc/nginx/http.d/default.conf" "${DEFAULT_VHOSTS[@]}")
-# 恢复默认 vhost（供回滚栈 eval 调用；proxy-manager 卸载段有同等实现）
-restore_nginx_default_vhosts() {
-    for f in "${DEFAULT_VHOSTS[@]}"; do
-        if [ -e "${f}.disabled-by-proxy" ] || [ -L "${f}.disabled-by-proxy" ]; then
-            mv -f "${f}.disabled-by-proxy" "$f" 2>/dev/null || true
-        fi
-    done
-    # 重建安装时删除的 sites-enabled/default 符号链接（Debian/Ubuntu 布局）
-    if [ "${NGINX_DEFAULT_SYMLINK:-0}" = "1" ] && [ -e /etc/nginx/sites-available/default ] && [ ! -e /etc/nginx/sites-enabled/default ] && [ ! -L /etc/nginx/sites-enabled/default ]; then
-        ln -s /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default 2>/dev/null || true
-    fi
-}
-
-# Debian/Ubuntu 的 sites-enabled/default 是指向 sites-available/default 的符号链接，
-# 若把符号链接与其目标都 mv 重命名，会留下指向不存在目标的悬空链接，
-# nginx.conf 的 include /etc/nginx/sites-enabled/* 通配符匹配到它即报 emerg（nginx -t 失败）。
-# 因此：符号链接只删除并记录（回滚/卸载时重建），真实文件才重命名为 .disabled-by-proxy。
+# 仅替换订阅配置，不移动默认站点，不删除用户的悬空链接。
+# 兼容旧版禁用的默认站点，重复安装时保留原有卸载标记。
 NGINX_DEFAULT_SYMLINK=0
-# 清理历史失败运行遗留的悬空符号链接，避免重复卡在同一处
-if [ -L /etc/nginx/sites-enabled/default.disabled-by-proxy ] && [ ! -e /etc/nginx/sites-enabled/default.disabled-by-proxy ]; then
-    rm -f /etc/nginx/sites-enabled/default.disabled-by-proxy
-    NGINX_DEFAULT_SYMLINK=1
-fi
-for f in "${DEFAULT_VHOSTS[@]}"; do
-    if [ -L "$f" ]; then
-        rm -f "$f"
-        if [ "$f" = "/etc/nginx/sites-enabled/default" ]; then
-            NGINX_DEFAULT_SYMLINK=1
-        fi
-    elif [ -e "$f" ]; then
-        mv -f "$f" "${f}.disabled-by-proxy" 2>/dev/null || true
+LEGACY_VHOSTS=0
+if [[ -f /etc/proxy-manager.env ]]; then
+    grep -qx 'NGINX_DEFAULT_SYMLINK="1"' /etc/proxy-manager.env && NGINX_DEFAULT_SYMLINK=1
+    if grep -qxE 'LEGACY_VHOSTS="1"|WEB_ROOT="(/usr/share/nginx/html|/var/www/html)"' /etc/proxy-manager.env; then
+        LEGACY_VHOSTS=1
     fi
-done
-add_rollback "restore_nginx_default_vhosts; service_manage restart nginx 2>/dev/null || service_manage start nginx 2>/dev/null || true"
-service_manage stop nginx 2>/dev/null || true
-sleep 1
+fi
+save_files "${NGINX_CONFIGS[@]}"
+rm -f -- "${NGINX_CONFIGS[@]}"
 
-# WEB_ROOT 已在 Clash 配置步骤中确定，确保目录存在
-mkdir -p "$WEB_ROOT"
+# 旧版使用公共目录。仅清理旧 env 指定目录中包含原节点 UUID 的文件，失败时一并恢复。
+cleanup_legacy_subscriptions() {
+    local root path uuid
+    [[ -f /etc/proxy-manager.env && -f "$WORK_DIR/backup/usr/local/etc/xray/config.json" ]] || return 0
+    root=$(sed -n 's/^WEB_ROOT="\([^"]*\)"$/\1/p' /etc/proxy-manager.env)
+    [[ "$root" == /usr/share/nginx/html || "$root" == /var/www/html ]] || return 0
+    uuid=$(jq -r '.inbounds[0].settings.clients[0].id // empty' \
+        "$WORK_DIR/backup/usr/local/etc/xray/config.json" 2>/dev/null) || return 0
+    [[ "$uuid" =~ ^[A-Fa-f0-9-]{36}$ ]] || return 0
+    for path in "$root/clash.yaml" "$root/nodes.txt" "$root/nodes_base64.txt"; do
+        [[ -f "$path" && ! -L "$path" ]] || continue
+        if [[ "$path" == */nodes_base64.txt ]]; then
+            base64 -d < "$path" 2>/dev/null | grep -F -- "$uuid" >/dev/null || continue
+        else
+            grep -Fq -- "$uuid" "$path" || continue
+        fi
+        prepare_files "$path"
+    done
+}
+cleanup_legacy_subscriptions
 
 # 订阅显示名称：自定义则用纯名称（不带扩展名，客户端按 Content-Type/内容识别格式），
 # 否则用默认文件名（带扩展名，兼容性最佳）
@@ -1851,26 +1827,19 @@ fi
 # 注意：测试文件名不能以 . 开头——nginx include 走 libc glob()，`*` 不匹配 dot 文件，
 # 点开头文件永不生效，检测会恒为可用（自定义精简构建上误报导致部署失败）
 NGINX_HAS_LIMIT_REQ=0
-LIMIT_REQ_TEST="$NGINX_CONF_DIR/limit_req_test_$$.conf"
-# 清理历史失败运行遗留的测试文件（非点文件名会被 *.conf 通配 include，
-# 残留文件在未编译 limit_req 模块的 nginx 上会使后续 nginx -t 永久失败）
-rm -f "$NGINX_CONF_DIR"/limit_req_test_*.conf
+LIMIT_REQ_TEST="$NGINX_CONF_DIR/limit_req_test_${WORK_DIR##*/}.conf"
+( set -o noclobber; : > "$LIMIT_REQ_TEST" ) || error "无法创建 Nginx 测试配置"
+SAVED_FILES+=("$LIMIT_REQ_TEST")
 # shellcheck disable=SC2016  # $binary_remote_addr 是 nginx 变量，必须保持字面量
 echo 'limit_req_zone $binary_remote_addr zone=_proxy_limit_req_test:1m rate=1r/s;' > "$LIMIT_REQ_TEST"
-# 仅凭 "unknown directive" 判定模块缺失：nginx -t 整体失败也可能由用户其他配置的无关错误引起，
-# 若按退出码判定会误判为无模块而静默放弃订阅限速（LC_ALL=C 保证错误文案稳定）
-# 三态判定：模块缺失 / 模块可用但有其他配置告警（打印根因）/ 完全通过
-LIMIT_REQ_TEST_ERR=$(nginx -t 2>&1 >/dev/null || true)
-if echo "$LIMIT_REQ_TEST_ERR" | grep -q 'unknown directive "limit_req_zone"'; then
-    NGINX_HAS_LIMIT_REQ=0
-elif [ -n "$LIMIT_REQ_TEST_ERR" ]; then
+# nginx -t 成功时也写 stderr，必须先看退出状态。
+if LIMIT_REQ_TEST_ERR=$(nginx -t 2>&1); then
     NGINX_HAS_LIMIT_REQ=1
-    # 此前探测输出被吞进变量只做 grep，用户有其他坏配置时根因第一环不可见；
-    # 如实打印，避免最终 nginx -t 失败时被误导性的端口占用结论带偏排查方向
-    warn "nginx -t 探测发现与本脚本无关的配置问题（原始输出如下，最终测试仍会校验）："
-    printf '%s\n' "$LIMIT_REQ_TEST_ERR"
+elif [[ "$LIMIT_REQ_TEST_ERR" == *'unknown directive "limit_req_zone"'* ]]; then
+    warn "Nginx 缺少 limit_req 模块，跳过订阅限速"
 else
-    NGINX_HAS_LIMIT_REQ=1
+    printf '%s\n' "$LIMIT_REQ_TEST_ERR" >&2
+    error "Nginx 配置检查失败，请检查上述错误"
 fi
 rm -f "$LIMIT_REQ_TEST"
 LIMIT_REQ_ZONE=""
@@ -1881,6 +1850,7 @@ if [ "$NGINX_HAS_LIMIT_REQ" -eq 1 ]; then
 fi
 
 # 创建订阅配置（使用 root+try_files 替代 alias，避免 Nginx 版本兼容性问题）
+(umask 077; : > "$NGINX_CONF")
 cat > "$NGINX_CONF" << NGINXEOF
 ${LIMIT_REQ_ZONE}
 
@@ -1894,18 +1864,17 @@ server {
     # 订阅端点不写访问日志，减少日志噪音并保护订阅路径隐私
     access_log off;
 
-    # 安全头
-    add_header X-Content-Type-Options "nosniff" always;
-    add_header X-Frame-Options "DENY" always;
-    add_header X-XSS-Protection "1; mode=block" always;
-
-    # 只允许特定路径访问订阅
+    # 两个 location 都设置 add_header，需分别声明安全响应头。
     location = /${SUB_PATH} {
         ${LIMIT_REQ_RULE}
         root ${WEB_ROOT};
         try_files /clash.yaml =404;
         default_type text/yaml;
         charset utf-8;
+        add_header Cache-Control "private, no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-XSS-Protection "1; mode=block" always;
         add_header Content-Disposition 'attachment; filename=${CLASH_SUB_FILENAME}' always;
     }
 
@@ -1917,6 +1886,10 @@ server {
         try_files /nodes_base64.txt =404;
         default_type text/plain;
         charset utf-8;
+        add_header Cache-Control "private, no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-XSS-Protection "1; mode=block" always;
         add_header Content-Disposition 'attachment; filename=${VLESS_SUB_FILENAME}' always;
     }
 
@@ -1940,20 +1913,7 @@ if command -v chcon &>/dev/null && command -v selinuxenabled &>/dev/null; then
     fi
 fi
 
-add_rollback "rm -f '$NGINX_CONF'; service_manage restart nginx 2>/dev/null || true"
-
-if ! nginx -t 2>&1; then
-    warn "Nginx 配置测试失败"
-    rm -f "$NGINX_CONF"
-    service_manage restart nginx 2>/dev/null || true
-    error "Nginx 配置错误，请检查端口 ${SUB_PORT} 是否被占用"
-fi
-if ! service_manage restart nginx 2>/dev/null; then
-    warn "Nginx 服务重启失败（配置已写入 ${NGINX_CONF}）"
-    journalctl -u nginx --no-pager -n 20 2>/dev/null || true
-    error "Nginx 服务重启失败，请检查上方日志"
-fi
-
+nginx -t || error "Nginx 配置错误，请检查上方日志"
 # ============================================
 # 12. 配置服务限制并启动
 # ============================================
@@ -1962,6 +1922,7 @@ step "配置服务并启动"
 if command -v systemctl &>/dev/null; then
     mkdir -p /etc/systemd/system/xray.service.d
     # 注意：StartLimitBurst/StartLimitIntervalSec 是 [Unit] 段指令，放 [Service] 会被 systemd 忽略
+    prepare_files /etc/systemd/system/xray.service.d/limits.conf
     cat > /etc/systemd/system/xray.service.d/limits.conf << 'SYSTEMD'
 [Unit]
 StartLimitBurst=3
@@ -1973,20 +1934,26 @@ LimitNPROC=32768
 Restart=always
 RestartSec=5
 SYSTEMD
-    add_rollback "rm -f /etc/systemd/system/xray.service.d/limits.conf"
 
     mkdir -p /etc/systemd/system/nginx.service.d
+    prepare_files /etc/systemd/system/nginx.service.d/limits.conf
     cat > /etc/systemd/system/nginx.service.d/limits.conf << 'SYSTEMD'
 [Service]
 LimitNOFILE=131072
 SYSTEMD
-    add_rollback "rm -f /etc/systemd/system/nginx.service.d/limits.conf"
 
     systemctl daemon-reload 2>/dev/null || true
 fi
 
+# 先加载服务限制，再重启一次 Nginx。
+NGINX_TOUCHED=1
+if ! service_manage restart nginx 2>/dev/null; then
+    warn "Nginx 服务重启失败（配置已写入 ${NGINX_CONF}）"
+    journalctl -u nginx --no-pager -n 20 2>/dev/null || true
+    error "Nginx 服务重启失败，请检查上方日志"
+fi
+
 # 启动失败不在此处中断，交由下方 is_service_active 检查输出 journalctl 诊断后再统一报错
-service_manage enable xray 2>/dev/null || true
 service_manage restart xray 2>/dev/null || true
 
 sleep 2
@@ -1998,7 +1965,7 @@ else
     if [ "$XRAY_USER_ORIG" != "root" ]; then
         warn "Xray 启动失败，尝试修复证书权限后重试..."
         ORIG_GROUP=$(id -gn "$XRAY_USER_ORIG" 2>/dev/null || echo "$XRAY_USER_ORIG")
-        chown "${XRAY_USER_ORIG}:${ORIG_GROUP}" /etc/xray /etc/xray/server.key /etc/xray/server.crt 2>/dev/null || true
+        chown "root:${ORIG_GROUP}" /etc/xray /etc/xray/server.key /etc/xray/server.crt 2>/dev/null || true
         chmod 750 /etc/xray 2>/dev/null || true
         chmod 640 /etc/xray/server.key 2>/dev/null || true
         service_manage restart xray 2>/dev/null || true
@@ -2013,14 +1980,13 @@ else
     fi
 fi
 
-service_manage enable nginx 2>/dev/null || true
-service_manage restart nginx 2>/dev/null || true
-
 # ============================================
 # 13. 创建管理脚本
 # ============================================
 step "创建管理脚本"
 
+prepare_files /etc/proxy-manager.env /usr/local/bin/proxy-manager
+(umask 077; : > /etc/proxy-manager.env)
 cat > /etc/proxy-manager.env << ENVEOF
 # proxy-manager 运行参数（由 install.sh 生成，重装时自动更新）
 SCRIPT_VERSION="${SCRIPT_VERSION}"
@@ -2032,14 +1998,20 @@ WEB_ROOT="${WEB_ROOT}"
 NGINX_CONF_DIR="${NGINX_CONF_DIR}"
 SUB_PORT="${SUB_PORT}"
 SUB_PATH="${SUB_PATH}"
-NGINX_DEFAULT_SYMLINK="${NGINX_DEFAULT_SYMLINK:-0}"
+NGINX_DEFAULT_SYMLINK="${NGINX_DEFAULT_SYMLINK}"
+LEGACY_VHOSTS="${LEGACY_VHOSTS}"
 INSTALL_SERVER_IP="${SERVER_IP}"
+XRAY_PUBLIC_KEY="${PUBLIC_KEY}"
 ENVEOF
 # env 含 SUB_PATH（订阅唯一路径，等同访问凭据），禁止其他用户读取
 chmod 600 /etc/proxy-manager.env
 
-cat > /usr/local/bin/proxy-manager << 'MGRSCRIPT'
+# 复用安装阶段的端口检查，精简系统无需额外安装 ss/netstat。
+cat > /usr/local/bin/proxy-manager << MGRHEADER
 #!/bin/bash
+$(declare -f check_port)
+MGRHEADER
+cat >> /usr/local/bin/proxy-manager << 'MGRSCRIPT'
 # Xray Proxy Manager __MGR_VERSION__
 # https://github.com/Evergreen05/xray-proxy-install
 
@@ -2054,14 +2026,15 @@ log() { echo -e "${GREEN}[INFO]${NC} $1"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 
 # 部署参数（由 install.sh 写入，缺失时回退默认值）
+# shellcheck source=/dev/null
 [ -f /etc/proxy-manager.env ] && . /etc/proxy-manager.env
 PROXY_PORTS=${PROXY_PORTS:-"443 8443 8880"}
 REALITY_PORTS=${REALITY_PORTS:-"443"}
 CDN_LABELS=${CDN_LABELS:-"Apple-Update"}
 NODE_TYPES=${NODE_TYPES:-"Reality TLS XHTTP"}
-WEB_ROOT=${WEB_ROOT:-/usr/share/nginx/html}
+WEB_ROOT=${WEB_ROOT:-/var/lib/xray-proxy/subscriptions}
 NGINX_CONF_DIR=${NGINX_CONF_DIR:-/etc/nginx/conf.d}
-SUB_PORT=${SUB_PORT:-10707}
+SUB_PORT=${SUB_PORT:-}
 SUB_PATH=${SUB_PATH:-}
 NGINX_DEFAULT_SYMLINK=${NGINX_DEFAULT_SYMLINK:-0}
 INSTALL_SERVER_IP=${INSTALL_SERVER_IP:-}
@@ -2089,6 +2062,8 @@ service_manage() {
             restart) rc-service "$service" restart ;;
             status)  rc-service "$service" status ;;
         esac
+    else
+        return 1
     fi
 }
 
@@ -2124,46 +2099,20 @@ show_info() {
     SERVER_IP=$(get_server_ip)
     UUID=$(jq -r '.inbounds[0].settings.clients[0].id' /usr/local/etc/xray/config.json 2>/dev/null || echo "unknown")
 
-    NGINX_CONF=""
-    for conf in "$NGINX_CONF_DIR/proxy-sub.conf" /etc/nginx/http.d/proxy-sub.conf /etc/nginx/sites-available/proxy-sub-secure; do
-        [ -f "$conf" ] && NGINX_CONF="$conf" && break
-    done
-
-    # env 值优先（部署时持久化，最可靠）；nginx 配置缺失/旧版 env 无 SUB_PATH 时退回 sed 提取（兼容无 grep -P 的系统）
-    SUB_PORT=${SUB_PORT:-$(sed -n 's/.*listen \([0-9]*\).*/\1/p' "$NGINX_CONF" 2>/dev/null | head -1)}
-    SUB_PATH=${SUB_PATH:-$(sed -n 's/.*location = \/\([a-zA-Z0-9_-]*\).*/\1/p' "$NGINX_CONF" 2>/dev/null | head -1)}
-
-    PRIVATE_KEY=$(jq -r '.inbounds[0].streamSettings.realitySettings.privateKey' /usr/local/etc/xray/config.json 2>/dev/null)
-    if [ -n "$PRIVATE_KEY" ] && [ "$PRIVATE_KEY" != "null" ]; then
-        PUB_OUT=$(xray x25519 -i "$PRIVATE_KEY" 2>&1 || true)
-        PUBLIC_KEY=$(echo "$PUB_OUT" | grep -iE '(public|公钥).*(key|密钥)' | sed -n 's/.*:[[:space:]]*//p' | tr -d '\r' | tr -d '[:space:]' | head -1)
-        if [ -z "$PUBLIC_KEY" ]; then
-            PUBLIC_KEY=$(echo "$PUB_OUT" | grep -oE '[A-Za-z0-9+/_-]{42,45}={0,2}' | head -1)
-        fi
-        [ -z "$PUBLIC_KEY" ] && PUBLIC_KEY="unknown"
-    else
-        PUBLIC_KEY="unknown"
-    fi
-
+    # 仅展示部署时记录的公钥，不再把 privateKey 放入进程参数或解析未知输出。
+    PUBLIC_KEY=${XRAY_PUBLIC_KEY:-unknown}
     echo -e "${BLUE}========== 服务器信息 ==========${NC}"
     echo -e "${GREEN}IP:${NC}       ${SERVER_IP}"
     echo -e "${GREEN}UUID:${NC}     ${UUID}"
     echo -e "${GREEN}公钥:${NC}     ${PUBLIC_KEY}"
     echo ""
     echo -e "${BLUE}========== 订阅信息 ==========${NC}"
-    echo -e "${GREEN}Clash 订阅 (Clash Meta / v2rayN 6.x+):${NC}"
-    echo "  http://${SERVER_IP}:${SUB_PORT}/${SUB_PATH}"
-    echo ""
-    echo -e "${GREEN}VLESS 通用订阅 (v2rayN/v2rayNG/Shadowrocket 旧版):${NC}"
-    echo "  http://${SERVER_IP}:${SUB_PORT}/${SUB_PATH}-vless"
-    echo ""
-    echo -e "${YELLOW}提示: 请确保云服务器安全组已放行端口 ${SUB_PORT}${NC}"
-    echo -e "${YELLOW}警告：订阅链接默认走 HTTP 明文，可能被中间人截获。${NC}"
-    echo -e "${YELLOW}建议仅在可信网络使用，或通过 SFTP/SCP 直接下载 ${WEB_ROOT:-/usr/share/nginx/html}/clash.yaml 到本地。${NC}"
+    get_sub_url "$SERVER_IP" || warn "未找到订阅配置"
+    echo -e "${YELLOW}提示: 请确保云服务器安全组已放行端口 ${SUB_PORT:-10707}${NC}"
     echo ""
     echo -e "${BLUE}========== 节点信息 ==========${NC}"
     local _ncount _i _label _port
-    _ncount=$(echo $CDN_LABELS | wc -w)
+    _ncount=$(wc -w <<< "$CDN_LABELS")
     echo -e "${YELLOW}共 $((_ncount * 3)) 个节点 = ${_ncount} 个伪装 CDN x 3 组 (Reality/TLS/XHTTP)${NC}"
     for _type in $NODE_TYPES; do
         echo ""
@@ -2186,60 +2135,59 @@ show_info() {
     done
 }
 
-port_check() {
-    local port=$1
-    if command -v ss &>/dev/null; then
-        ss -tlnp | grep -q ":${port} "
-    elif command -v netstat &>/dev/null; then
-        netstat -tlnp 2>/dev/null | grep -q ":${port} "
-    else
-        false
-    fi
+# info、sub 和 status 共享同一来源，兼容缺少 SUB_PATH 的旧版环境文件。
+load_subscription() {
+    local conf
+    if [[ -n "$SUB_PORT" && -n "$SUB_PATH" ]]; then return 0; fi
+    for conf in "$NGINX_CONF_DIR/proxy-sub.conf" /etc/nginx/conf.d/proxy-sub.conf \
+            /etc/nginx/http.d/proxy-sub.conf /etc/nginx/sites-available/proxy-sub-secure; do
+        [[ -r "$conf" ]] || continue
+        SUB_PORT=${SUB_PORT:-$(sed -n 's/.*listen \([0-9]*\).*/\1/p' "$conf" | head -1)}
+        SUB_PATH=${SUB_PATH:-$(sed -n 's/.*location = \/\([a-zA-Z0-9_-]*\).*/\1/p' "$conf" | head -1)}
+        [[ -n "$SUB_PATH" ]] && break
+    done
+    SUB_PORT=${SUB_PORT:-10707}
+    [[ -n "$SUB_PATH" ]]
 }
 
-# 提取订阅地址（供 sub 命令使用）
 get_sub_url() {
-    local conf=""
-    # 查找清单与 show_info() 保持一致（含 Alpine 的 http.d 布局兜底）
-    for c in "$NGINX_CONF_DIR/proxy-sub.conf" /etc/nginx/http.d/proxy-sub.conf /etc/nginx/sites-available/proxy-sub-secure; do
-        [ -f "$c" ] && conf="$c" && break
-    done
-    [ -z "$conf" ] && return 1
-    local port path ip
-    port=$(sed -n 's/.*listen \([0-9]*\).*/\1/p' "$conf" 2>/dev/null | head -1)
-    path=$(sed -n 's/.*location = \/\([a-zA-Z0-9_-]*\).*/\1/p' "$conf" 2>/dev/null | head -1)
-    ip=$(get_server_ip)
-    [ "$ip" = "unknown" ] && ip="<服务器IP>"
-    if [ -n "$port" ] && [ -n "$path" ]; then
-        echo -e "${GREEN}Clash 订阅 (Clash Meta / v2rayN 6.x+):${NC}"
-        echo "  http://${ip}:${port}/${path}"
-        echo ""
-        echo -e "${GREEN}VLESS 通用订阅 (v2rayN/v2rayNG/Shadowrocket 旧版):${NC}"
-        echo "  http://${ip}:${port}/${path}-vless"
-        echo ""
-        echo -e "${YELLOW}警告：订阅链接默认走 HTTP 明文，可能被中间人截获。${NC}"
-        echo -e "${YELLOW}建议仅在可信网络使用，或通过 SFTP/SCP 直接下载 ${WEB_ROOT:-/usr/share/nginx/html}/clash.yaml 到本地。${NC}"
-    fi
+    local ip
+    load_subscription || return 1
+    ip=${1:-$(get_server_ip)}
+    [[ "$ip" == "unknown" ]] && ip="<服务器IP>"
+    echo -e "${GREEN}Clash 订阅 (Clash Meta / v2rayN 6.x+):${NC}"
+    echo "  http://${ip}:${SUB_PORT}/${SUB_PATH}"
+    echo ""
+    echo -e "${GREEN}VLESS 通用订阅 (v2rayN/v2rayNG/Shadowrocket 旧版):${NC}"
+    echo "  http://${ip}:${SUB_PORT}/${SUB_PATH}-vless"
+    echo ""
+    echo -e "${YELLOW}警告：订阅链接默认走 HTTP 明文，可能被中间人截获。${NC}"
+    echo -e "${YELLOW}建议仅在可信网络使用，或通过 SFTP/SCP 直接下载 ${WEB_ROOT}/clash.yaml 到本地。${NC}"
 }
 
 test_config() {
+    local result=0 output
     echo -e "${BLUE}========== 配置测试 ==========${NC}"
-    if xray run -test -config /usr/local/etc/xray/config.json >/dev/null 2>&1; then
+    if output=$(xray run -test -config /usr/local/etc/xray/config.json 2>&1); then
         echo -e "Xray 配置:  ${GREEN}通过${NC}"
     else
         echo -e "Xray 配置:  ${RED}失败${NC}"
-        xray run -test -config /usr/local/etc/xray/config.json 2>&1 | tail -5
+        tail -5 <<< "$output"
+        result=1
     fi
-    if nginx -t >/dev/null 2>&1; then
+    if output=$(nginx -t 2>&1); then
         echo -e "Nginx 配置: ${GREEN}通过${NC}"
     else
         echo -e "Nginx 配置: ${RED}失败${NC}"
-        nginx -t 2>&1 | tail -5
+        tail -5 <<< "$output"
+        result=1
     fi
+    return "$result"
 }
 
 case "$1" in
     status)
+        load_subscription || true
         echo -e "${GREEN}=== Xray 服务状态 ===${NC}"
         if is_service_active xray; then echo "Xray: 运行中"; else echo "Xray: 未运行"; fi
         echo ""
@@ -2248,34 +2196,28 @@ case "$1" in
         echo ""
         echo -e "${GREEN}=== 端口监听 ===${NC}"
         for port in $PROXY_PORTS; do
-            if port_check "$port"; then echo -e "  端口 ${port}: ${GREEN}正常${NC}"; else echo -e "  端口 ${port}: ${RED}未监听${NC}"; fi
+            if check_port "$port"; then echo -e "  端口 ${port}: ${GREEN}正常${NC}"; else echo -e "  端口 ${port}: ${RED}未监听${NC}"; fi
         done
-        if port_check "$SUB_PORT"; then echo -e "  端口 ${SUB_PORT} (订阅): ${GREEN}正常${NC}"; else echo -e "  端口 ${SUB_PORT} (订阅): ${RED}未监听${NC}"; fi
+        if check_port "$SUB_PORT"; then echo -e "  端口 ${SUB_PORT} (订阅): ${GREEN}正常${NC}"; else echo -e "  端口 ${SUB_PORT} (订阅): ${RED}未监听${NC}"; fi
         ;;
-    restart)
-        echo -e "${YELLOW}重启服务...${NC}"
-        service_manage restart xray
-        service_manage restart nginx
-        echo -e "${GREEN}服务已重启${NC}"
-        ;;
-    stop)
-        echo -e "${YELLOW}停止服务...${NC}"
-        service_manage stop xray
-        service_manage stop nginx
-        echo -e "${GREEN}服务已停止${NC}"
-        ;;
-    start)
-        echo -e "${YELLOW}启动服务...${NC}"
-        service_manage start xray
-        service_manage start nginx
-        echo -e "${GREEN}服务已启动${NC}"
+    start|stop|restart)
+        result=0
+        for svc in xray nginx; do
+            if service_manage "$1" "$svc"; then
+                log "$svc $1 成功"
+            else
+                warn "$svc $1 失败"
+                result=1
+            fi
+        done
+        exit "$result"
         ;;
     config)
         echo -e "${GREEN}Xray 配置 (privateKey 已脱敏，完整密钥请用 root 查看原文件):${NC}"
         jq '(.inbounds[] | select(.streamSettings.realitySettings.privateKey) | .streamSettings.realitySettings.privateKey) = "***REDACTED***"' /usr/local/etc/xray/config.json
         ;;
     rules)
-        RULES_PATH="${WEB_ROOT:-/usr/share/nginx/html}/clash.yaml"
+        RULES_PATH="${WEB_ROOT:-/var/lib/xray-proxy/subscriptions}/clash.yaml"
         # 回退兜底：WEB_ROOT 为空或路径不存在时，尝试两个常见发行版默认路径
         [ -f "$RULES_PATH" ] || RULES_PATH="/usr/share/nginx/html/clash.yaml"
         [ -f "$RULES_PATH" ] || RULES_PATH="/var/www/html/clash.yaml"
@@ -2292,7 +2234,7 @@ case "$1" in
         show_info
         ;;
     sub)
-        get_sub_url || echo -e "${RED}未找到订阅配置${NC}"
+        get_sub_url || { warn "未找到订阅配置"; exit 1; }
         ;;
     test)
         test_config
@@ -2307,9 +2249,19 @@ case "$1" in
                 exit 0
             fi
         fi
-        service_manage stop xray 2>/dev/null || true
-        service_manage stop nginx 2>/dev/null || true
-        service_manage disable xray 2>/dev/null || true
+        [[ $EUID -eq 0 ]] || { warn "请使用 root 权限卸载"; exit 1; }
+        XRAY_UNINSTALL_TMP=$(mktemp) || { warn "无法创建临时文件"; exit 1; }
+        trap 'rm -f "$XRAY_UNINSTALL_TMP"' EXIT
+        if ! curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+                "https://github.com/XTLS/Xray-install/raw/main/install-release.sh" -o "$XRAY_UNINSTALL_TMP" ||
+                [[ ! -s "$XRAY_UNINSTALL_TMP" ]] || ! bash -n "$XRAY_UNINSTALL_TMP"; then
+            warn "无法获取 Xray 卸载脚本，已取消卸载并保留原配置"
+            exit 1
+        fi
+        if ! bash "$XRAY_UNINSTALL_TMP" remove; then
+            warn "Xray 卸载脚本执行失败，已保留本项目的配置和管理脚本，请检查服务状态"
+            exit 1
+        fi
         rm -f /usr/local/etc/xray/config.json
         rm -f /etc/xray/server.crt /etc/xray/server.key
         rm -f "$NGINX_CONF_DIR/proxy-sub.conf"
@@ -2317,30 +2269,26 @@ case "$1" in
         rm -f /etc/nginx/http.d/proxy-sub.conf 2>/dev/null || true
         rm -f /etc/nginx/sites-available/proxy-sub-secure
         rm -f /etc/nginx/sites-enabled/proxy-sub-secure
-        # 恢复安装时被重命名禁用的发行版默认 vhost（如有）
-        # 清单与安装时 DEFAULT_VHOSTS 对齐：显式列出 conf.d/default.conf，
-        # 避免 env 丢失导致 NGINX_CONF_DIR 回退 http.d 时漏恢复
-        for f in "$NGINX_CONF_DIR/default.conf" /etc/nginx/conf.d/default.conf /etc/nginx/http.d/default.conf /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default; do
-            if [ -e "${f}.disabled-by-proxy" ] || [ -L "${f}.disabled-by-proxy" ]; then
-                mv -f "${f}.disabled-by-proxy" "$f" 2>/dev/null || true
+        # 仅处理旧版安装标记的备份。保留用户后来创建的同名站点。
+        if [[ "${LEGACY_VHOSTS:-0}" == 1 ]]; then
+            for f in /etc/nginx/conf.d/default.conf /etc/nginx/http.d/default.conf \
+                    /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default; do
+                if [[ -e "${f}.disabled-by-proxy" || -L "${f}.disabled-by-proxy" ]]; then
+                    if [[ -e "$f" || -L "$f" ]]; then
+                        warn "$f 已存在，保留旧备份 ${f}.disabled-by-proxy"
+                    else
+                        mv "${f}.disabled-by-proxy" "$f" || warn "恢复 $f 失败"
+                    fi
+                fi
+            done
+            if [[ "$NGINX_DEFAULT_SYMLINK" == 1 && -f /etc/nginx/sites-available/default &&
+                  ! -e /etc/nginx/sites-enabled/default && ! -L /etc/nginx/sites-enabled/default ]]; then
+                ln -s /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default
             fi
-        done
-        # 重建安装时删除的 sites-enabled/default 符号链接（Debian/Ubuntu 布局）
-        if [ "${NGINX_DEFAULT_SYMLINK:-0}" = "1" ] && [ -e /etc/nginx/sites-available/default ] && [ ! -e /etc/nginx/sites-enabled/default ] && [ ! -L /etc/nginx/sites-enabled/default ]; then
-            ln -s /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default 2>/dev/null || true
         fi
-        # 删除订阅文件：优先用部署时记录的 WEB_ROOT，回退到两个常见路径兜底
-        rm -f "${WEB_ROOT:-/usr/share/nginx/html}/clash.yaml" 2>/dev/null || true
-        rm -f /var/www/html/clash.yaml 2>/dev/null || true
-        rm -f /usr/share/nginx/html/clash.yaml 2>/dev/null || true
-        # 清理 VLESS 通用订阅文件
-        rm -f "${WEB_ROOT:-/usr/share/nginx/html}/nodes.txt" 2>/dev/null || true
-        rm -f "${WEB_ROOT:-/usr/share/nginx/html}/nodes_base64.txt" 2>/dev/null || true
-        rm -f /var/www/html/nodes.txt 2>/dev/null || true
-        rm -f /var/www/html/nodes_base64.txt 2>/dev/null || true
-        rm -f /usr/share/nginx/html/nodes.txt 2>/dev/null || true
-        rm -f /usr/share/nginx/html/nodes_base64.txt 2>/dev/null || true
-        rm -f /usr/local/bin/proxy-manager
+        # 不清理公共站点根目录中的同名文件。
+        rm -f /var/lib/xray-proxy/subscriptions/{clash.yaml,nodes.txt,nodes_base64.txt}
+        rmdir /var/lib/xray-proxy/subscriptions /var/lib/xray-proxy 2>/dev/null || true
         rm -f /etc/sysctl.d/99-proxy-optimized.conf
         rm -f /etc/security/limits.d/99-proxy.conf
         # 只删除本脚本写入的 drop-in，目录内若有用户自定义配置则保留（与 nginx 处理一致）
@@ -2349,28 +2297,20 @@ case "$1" in
         # 只删除本脚本写入的 drop-in，目录内若有用户自定义配置则保留
         rm -f /etc/systemd/system/nginx.service.d/limits.conf
         rmdir /etc/systemd/system/nginx.service.d 2>/dev/null || true
-        rm -f /etc/proxy-manager.env
+        rm -f /etc/proxy-manager.env /usr/local/bin/proxy-manager
         if command -v systemctl &>/dev/null; then
             systemctl daemon-reload 2>/dev/null || true
         fi
-        # 卸载 Xray：先下载卸载脚本到临时文件，校验非空后执行
-        # 避免直接 bash -c "$(curl)" 模式：curl 失败时 bash -c "" 返回 0，会误判为卸载成功
-        # 用 bash tmpfile remove（不带 @）：file 成为 $0，remove 成为 $1
-        XRAY_UNINSTALL_TMP=$(mktemp 2>/dev/null || echo "/tmp/xray-uninstall.$$.sh")
-        if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "https://github.com/XTLS/Xray-install/raw/main/install-release.sh" -o "$XRAY_UNINSTALL_TMP" 2>/dev/null && [ -s "$XRAY_UNINSTALL_TMP" ]; then
-            bash "$XRAY_UNINSTALL_TMP" remove 2>/dev/null || warn "Xray 卸载脚本执行失败，请手动清理 /usr/local/bin/xray 和 systemd 服务文件"
-        else
-            warn "无法下载 Xray 卸载脚本（GitHub 不可达），请手动执行: bash -c \"\$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)\" @ remove"
-        fi
-        rm -f "$XRAY_UNINSTALL_TMP"
+        result=0
         sysctl --system >/dev/null 2>&1 || true
         # 恢复配置后重启 nginx，使默认 vhost 恢复生效、订阅端点移除
-        service_manage restart nginx 2>/dev/null || true
+        service_manage restart nginx || { warn "重启 Nginx 失败"; result=1; }
         echo -e "${YELLOW}提示: 内核优化参数已从配置文件移除，已加载到内存的值将在重启后完全恢复${NC}"
         if [ -f /swapfile ]; then
             echo -e "${YELLOW}提示: 本脚本创建的 Swap（/swapfile 及 fstab 对应行）属系统级增强，卸载代理时有意保留；"
             echo -e "如需移除请手动执行 swapoff /swapfile、rm -f /swapfile 并删除 fstab 对应行${NC}"
         fi
+        (( result == 0 )) || exit 1
         echo -e "${GREEN}卸载完成${NC}"
         ;;
     *)
@@ -2395,15 +2335,44 @@ case "$1" in
 esac
 MGRSCRIPT
 
-chmod +x /usr/local/bin/proxy-manager
+chmod 755 /usr/local/bin/proxy-manager
 # 将单一版本源写入已生成的管理脚本（heredoc 为引用 quoted 形态，不做变量展开）
 sed -i "s/__MGR_VERSION__/${SCRIPT_VERSION}/g" /usr/local/bin/proxy-manager 2>/dev/null || true
-add_rollback "rm -f /usr/local/bin/proxy-manager"
 
 # ============================================
 # 14. 防火墙放行与健康检查
 # ============================================
-step "防火墙放行与健康检查"
+step "健康检查与防火墙放行"
+
+# 先验证本地服务和订阅内容，再开放防火墙。忽略代理环境变量和 .curlrc，
+# 通过 stdin 传入 URL，避免随机订阅路径出现在 curl 的命令行中。
+check_subscription() {
+    local name=$1 suffix=$2 expected=$3 host code
+    for host in 127.0.0.1 localhost; do
+        if code=$(curl -q --noproxy '*' --connect-timeout 2 --max-time 5 -sS \
+                -o "$WORK_DIR/response" -w '%{http_code}' -K - \
+                <<< "url = \"http://${host}:${SUB_PORT}/${SUB_PATH}${suffix}\"") &&
+                [[ "$code" == 200 && -s "$expected" ]] && cmp -s "$WORK_DIR/response" "$expected"; then
+            log "订阅端点 ($name): 内容校验通过"
+            return 0
+        fi
+    done
+    warn "订阅端点 ($name): HTTP ${code:-000} 或内容不匹配"
+    return 1
+}
+
+HEALTH_OK=1
+for svc in xray nginx; do
+    if ! is_service_active "$svc"; then warn "$svc 未运行"; HEALTH_OK=0; fi
+done
+for port in "${PROXY_PORTS[@]}"; do
+    if ! check_port "$port"; then warn "端口 $port 未监听"; HEALTH_OK=0; fi
+done
+check_subscription Clash "" "$WEB_ROOT/clash.yaml" || HEALTH_OK=0
+check_subscription VLESS "-vless" "$WEB_ROOT/nodes_base64.txt" || HEALTH_OK=0
+(( HEALTH_OK )) || error "健康检查未通过，取消部署"
+service_manage enable xray 2>/dev/null || warn "无法设置 Xray 开机启动"
+service_manage enable nginx 2>/dev/null || warn "无法设置 Nginx 开机启动"
 
 FIREWALLD_PENDING_RELOAD=0
 open_firewall_port() {
@@ -2455,45 +2424,7 @@ if [ "$FIREWALLD_PENDING_RELOAD" -eq 1 ]; then
     fi
 fi
 
-HEALTH_OK=1
-if is_service_active xray; then log "Xray: 运行中"; else warn "Xray: 未运行"; HEALTH_OK=0; fi
-if is_service_active nginx; then log "Nginx: 运行中"; else warn "Nginx: 未运行"; HEALTH_OK=0; fi
-for port in "${PROXY_PORTS[@]}"; do
-    if check_port "$port"; then log "端口 ${port}: 正常"; else warn "端口 ${port}: 未监听"; HEALTH_OK=0; fi
-done
-# curl 连接失败时自身已输出 000 且退出码非 0，不可再 || echo "000"（会拼接成 000000）
-SUB_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${SUB_PORT}/${SUB_PATH}" 2>/dev/null || true)
-SUB_HTTP_CODE=${SUB_HTTP_CODE:-000}
-# 127.0.0.1 不通时回退 localhost（IPv6-only 或 loopback 特殊配置环境）
-if [ "$SUB_HTTP_CODE" != "200" ]; then
-    SUB_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:${SUB_PORT}/${SUB_PATH}" 2>/dev/null || true)
-    SUB_HTTP_CODE=${SUB_HTTP_CODE:-000}
-fi
-if [ "$SUB_HTTP_CODE" = "200" ]; then
-    log "订阅端点 (Clash): 可访问"
-else
-    warn "订阅端点 (Clash): HTTP ${SUB_HTTP_CODE}（不可访问）"
-    HEALTH_OK=0
-fi
-VLESS_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${SUB_PORT}/${SUB_PATH}-vless" 2>/dev/null || true)
-VLESS_HTTP_CODE=${VLESS_HTTP_CODE:-000}
-if [ "$VLESS_HTTP_CODE" != "200" ]; then
-    VLESS_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:${SUB_PORT}/${SUB_PATH}-vless" 2>/dev/null || true)
-    VLESS_HTTP_CODE=${VLESS_HTTP_CODE:-000}
-fi
-if [ "$VLESS_HTTP_CODE" = "200" ]; then
-    log "订阅端点 (VLESS): 可访问"
-else
-    warn "订阅端点 (VLESS): HTTP ${VLESS_HTTP_CODE}（不可访问）"
-    HEALTH_OK=0
-fi
-
-[ "$HEALTH_OK" -eq 0 ] && warn "部分服务异常，请检查日志: proxy-manager log"
-
 DEPLOY_SUCCESS=1
-
-# 部署成功，清理覆盖安装前的配置备份
-rm -f /usr/local/etc/xray/config.json.prevbak /etc/xray/server.crt.prevbak /etc/xray/server.key.prevbak 2>/dev/null || true
 
 # ============================================
 # 输出部署结果

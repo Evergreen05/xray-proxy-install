@@ -4,12 +4,12 @@
 
 [中文](README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v4.5.7-blue)
+![Version](https://img.shields.io/badge/version-v4.5.8-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e-commerce networks (v4.5.7). BBR optimization, auto Swap, Clash subscription, multi-distro support. Fragment splitting takes effect on the client subscription side only; the server no longer keeps an invalid fragment config.
+VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e-commerce networks (v4.5.8). BBR optimization, auto Swap, Clash subscription, multi-distro support. Fragment splitting takes effect on the client subscription side only; the server no longer keeps an invalid fragment config.
 
 </div>
 
@@ -40,7 +40,7 @@ VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e
 - Supported OS: Ubuntu 16.04+, Debian 9+, CentOS 7+, RHEL 7+, Rocky/Alma/Anolis 8+, Fedora 29+, openSUSE, Arch, Alpine (bash required)
 - Kernel 4.9+ recommended (for BBR)
 - Open ports in your cloud security group: **443**, **8443**, **8880**, **10707**
-- `curl` or `wget` installed (most systems have them pre-installed)
+- Install `curl` before running the script. It checks the public IPv4 address before installing dependencies.
 
 ### Option 1: One-Click Install (Recommended)
 
@@ -50,7 +50,7 @@ Run this on your server as root:
 bash <(curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh)
 ```
 
-Or with `wget`:
+Piping the script from `wget` automatically selects unattended mode.
 
 ```bash
 wget -qO- https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh | bash
@@ -102,9 +102,9 @@ bash install.sh
 - **Cross-init**: Supports systemd/sysvinit/OpenRC (3 service managers)
 - **Auto firewall**: Configures ufw/firewalld/iptables automatically (with rule persistence)
 - **SELinux compatible**: Auto-sets httpd_sys_content_t on CentOS/RHEL/Anolis
-- **Auto rollback**: Any failure triggers automatic rollback of all changes (restores previous config on overwrite installs)
+- **Rollback** restores managed files and attempts to restore the previous service state. See [rollback limits](#auto-rollback-on-failure).
 - **Management CLI**: `proxy-manager` command for post-deploy administration (includes config test & subscription URL query)
-- **Key fallback**: Multiple X25519 extraction and validation modes (JSON, regex, OpenSSL local generation, etc.), compatible with different Xray version outputs
+- **Key compatibility** covers labeled, JSON and two-line output. Unrecognized output triggers OpenSSL key generation.
 
 ## Supported Operating Systems
 
@@ -128,7 +128,7 @@ bash install.sh
 
 ## Important Notes
 
-- **Subscription is HTTP by default**: The generated subscription URL is `http://IP:10707/random-path`. HTTP is transmitted in plaintext and can be intercepted by middleboxes. Use it only on trusted networks, or download `/usr/share/nginx/html/clash.yaml` directly via SFTP/SCP. HTTPS requires your own domain and certificate. The safest option is to avoid the public subscription URL entirely and copy the config file locally with SFTP/SCP.
+- **Subscription is HTTP by default**: The generated subscription URL is `http://IP:10707/random-path`. HTTP is transmitted in plaintext and can be intercepted by middleboxes. Use it only on trusted networks, or download `/var/lib/xray-proxy/subscriptions/clash.yaml` directly via SFTP/SCP. HTTPS requires your own domain and certificate. The safest option is to avoid the public subscription URL entirely and copy the config file locally with SFTP/SCP.
 - **TLS nodes need skip-cert-verify**: Port 8443 uses a self-signed certificate; clients must enable `skip-cert-verify`.
 - **Reality is the primary node**: The 443 Reality node requires no extra settings and is recommended for daily use; TLS and XHTTP serve as backup/compatibility nodes.
 
@@ -141,10 +141,10 @@ The script runs through **14 steps** (plus a pre-check and final output):
 | Pre | Root privilege check & distro detection |
 | 1 | Acquire public IP + NTP clock sync check |
 | 2 | Memory check & Swap configuration (interactive: asks whether to configure and size; -y: skips) |
-| 3 | Environment check & port conflict detection (stop old services, cleanup, backup old config) |
+| 3 | Record service state and check port conflicts. Recheck ports used by an active Xray service in step 6. |
 | 4 | System update & dependency installation |
 | 5 | Network kernel optimization (BBR/TCP/file descriptors; interactive: asks bandwidth for smart calculation; -y: uses defaults) |
-| 6 | Install Xray-core (pinned version, fallback to latest) |
+| 6 | Download and check the installer, back up the configuration, stop the previous Xray service and install the core |
 | 7 | Generate UUID, X25519 keypair, Short ID, subscription path; **preflight Reality dest (TLS1.3 + h2), auto-fallback to backup pool on failure** |
 | 8 | Generate Xray config (3 inbounds: Reality + TLS + XHTTP) + config pre-check |
 | 9 | Generate self-signed ECC certificates (SAN covers camouflage domains) with secure permissions |
@@ -152,7 +152,7 @@ The script runs through **14 steps** (plus a pre-check and final output):
 | 11 | Configure Nginx subscription endpoints (Clash + VLESS) |
 | 12 | Configure systemd limits & start services (with auto cert-permission repair) |
 | 13 | Create `proxy-manager` CLI tool |
-| 14 | Firewall rules & health checks |
+| 14 | Check services, ports and both subscription responses before enabling services at boot and opening firewall ports |
 | Output | Print deployment results, node list, subscription URL |
 
 ## Node Configuration
@@ -258,11 +258,13 @@ proxy-manager test       # Test Xray & Nginx config validity
 proxy-manager start      # Start all services
 proxy-manager stop       # Stop all services
 proxy-manager restart    # Restart all services
-proxy-manager config     # View Xray config (JSON formatted)
+proxy-manager config     # View Xray config with privateKey redacted
 proxy-manager rules      # View Clash rules file path
 proxy-manager log        # View last 50 lines of Xray logs
 proxy-manager uninstall  # Completely uninstall (configs, certs, rules; add -y to skip confirmation)
 ```
+
+`proxy-manager test` checks both Xray and Nginx and exits with a nonzero status if either check fails. `start`, `stop` and `restart` also report the result for each service.
 
 ## Required Ports
 
@@ -348,6 +350,13 @@ Auto-installed packages:
 - **Config pre-check**: jq JSON validation + `xray run -test` semantic check; aborts and rolls back on failure; Reality dest is additionally preflighted for TLS1.3 + h2 in Step 7 with automatic fallback
 
 ## Version History
+
+### v4.5.8
+
+- Port conflicts stop the installer even in unattended mode. Other web services and default sites stay in place.
+- Subscriptions now live in `/var/lib/xray-proxy/subscriptions/`. On upgrade the installer only removes files in the recorded legacy web root that contain the previous node UUID. Check for other copies and update custom backup or download paths.
+- Both subscription responses must match the generated files. Configuration, startup or health check failures trigger rollback and a nonzero exit status.
+- `proxy-manager info` displays the public key recorded at installation. Uninstall leaves services and configuration intact if downloading or parsing the removal script fails.
 
 ### v4.5.7
 
@@ -435,19 +444,16 @@ Auto-installed packages:
 
 ### Auto Rollback on Failure
 
-If any step fails, the script automatically:
-- Stops services
-- Removes installed packages
-- Deletes configs and certificates
-- Restores original sysctl settings
-- Cleans Nginx configuration
+On a deployment error or INT, TERM or HUP signal, the installer restores backed-up Xray configuration, certificates, subscriptions, Nginx subscription settings, management files and tuning files before releasing the lock. It attempts to restore the previous service state. A failed file restore leaves a private backup directory and prints its location.
+
+Rollback may leave package upgrades, an updated Xray binary, live kernel settings, firewall rules or a replacement swap file in place. Power loss and SIGKILL prevent cleanup. Keep an independent backup before reinstalling.
 
 ### Common Issues
 
 **Key generation failure**
 ```
 Ensure xray is installed correctly: xray version; xray x25519
-The script has 5 fallback modes including OpenSSL generation.
+Verify that OpenSSL supports X25519. Keep key output private.
 ```
 
 **Nginx fails to start**
@@ -491,8 +497,8 @@ nginx -t                                  # Nginx config test
 | Xray config | `/usr/local/etc/xray/config.json` |
 | Xray certs | `/etc/xray/server.crt` / `/etc/xray/server.key` |
 | Xray binary | `/usr/local/bin/xray` |
-| Clash subscription | `/usr/share/nginx/html/clash.yaml` (or `/var/www/html/`) |
-| VLESS universal subscription | `/usr/share/nginx/html/nodes.txt` (raw) + `nodes_base64.txt` (base64) |
+| Clash subscription | `/var/lib/xray-proxy/subscriptions/clash.yaml` |
+| VLESS universal subscription | `/var/lib/xray-proxy/subscriptions/nodes.txt` (raw) + `nodes_base64.txt` (base64) |
 | Nginx config | `/etc/nginx/conf.d/proxy-sub.conf` (Alpine: `/etc/nginx/http.d/proxy-sub.conf`) |
 | Manager CLI | `/usr/local/bin/proxy-manager` |
 | Manager CLI env | `/etc/proxy-manager.env` |
@@ -505,6 +511,17 @@ nginx -t                                  # Nginx config test
 ```bash
 proxy-manager uninstall
 ```
+
+## Local tests
+
+Run as an unprivileged Linux user with Bash, Python 3.9+, jq, OpenSSL and standard command-line tools. When Nginx is installed, the suite also checks HTTP responses over loopback.
+
+```bash
+bash -n install.sh
+python3 tests/test_install.py
+```
+
+The suite redirects paths into a temporary directory and simulates package installs, downloads, services and Xray. Back up your existing configuration before a real deployment.
 
 ## Disclaimer
 
