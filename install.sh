@@ -4,7 +4,8 @@ set -e -o pipefail
 export LC_ALL=C
 
 # ============================================
-# Xray Proxy Install Script v4.5.8
+# Xray Proxy Install Script v4.6.0
+# v4.6.0: 订阅单独更新，按域名分配 DNS，增加自动回退、应用策略和广告开关
 # Protocol: VLESS + Reality + Vision + Fragment（Fragment 在客户端订阅侧生效）
 # v4.5.8: 覆盖安装失败恢复受管文件与服务，隔离订阅目录，健康检查失败返回非零
 # v4.5.7: 并发锁改 PID+starttime 双字段判定（免疫 PID 复用与僵尸进程误判，兼容 bash <(curl) 形态）、
@@ -47,21 +48,26 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 # 单一版本源：改这里即可同步 install.sh 头部注释与 proxy-manager 输出
-SCRIPT_VERSION="v4.5.8"
+SCRIPT_VERSION="v4.6.0"
 
 # 非交互模式支持
 AUTO_YES=0
+UPDATE_SUB=0
 for arg in "$@"; do
     case "$arg" in
         -y|--yes) AUTO_YES=1 ;;
+        --update-subscription) UPDATE_SUB=1 ;;
         -h|--help)
-            echo "用法: bash install.sh [-y|--yes] [-h|--help]"
+            echo "用法: bash install.sh [-y|--yes] [--update-subscription] [-h|--help]"
             echo "  -y, --yes   无人值守模式（自动确认所有提示）"
+            echo "  --update-subscription  只更新 Clash 订阅模板，保留节点和服务"
             echo "  -h, --help  显示帮助"
+            echo "  可选环境变量: CLASH_IPV6=true|false，RULES_CDN_PREFIX=https://..."
             exit 0
             ;;
         *)
-            echo "[WARN] 未知参数: $arg（已忽略）"
+            echo "[ERROR] 未知参数: $arg，请查看 --help" >&2
+            exit 2
             ;;
     esac
 done
@@ -74,7 +80,7 @@ info() { echo -e "${BLUE}[INFO $(date '+%H:%M:%S')]${NC} $1"; }
 # 非交互 stdin 守卫：curl|bash 管道执行时 bash 增量读取脚本，任何 read 都会把后续
 # 脚本文本当作输入吞掉，轻则变量拿到乱值、重则解析错位崩溃。检测到非终端 stdin
 # 时强制无人值守模式（AUTO_YES 分支已覆盖全部 read 提示，EOF 场景均有安全默认值）
-if [ ! -t 0 ]; then
+if (( ! UPDATE_SUB )) && [ ! -t 0 ]; then
     warn "未检测到交互终端（stdin 非终端），自动启用无人值守模式"
     AUTO_YES=1
 fi
@@ -94,6 +100,7 @@ step() {
 [[ $EUID -eq 0 ]] || error "请使用 root 权限运行此脚本"
 DEPLOY_SUCCESS=0
 WORK_DIR=""
+STAGED_SUB=""
 SAVED_FILES=()
 XRAY_TOUCHED=0
 NGINX_TOUCHED=0
@@ -221,6 +228,7 @@ finish_install() {
         (( status != 0 )) || status=1
         rollback
     fi
+    if [[ -n "$STAGED_SUB" ]]; then rm -f -- "$STAGED_SUB"; fi
     if (( KEEP_BACKUPS )); then
         warn "请从 $WORK_DIR/backup 手动恢复并妥善清理备份"
     elif [[ -n "$WORK_DIR" ]]; then
@@ -295,6 +303,398 @@ fi
 # 锁文件仅属主可读写，防止其他本地用户伪造锁造成 DoS
 chmod 600 "$LOCK_FILE" 2>/dev/null || true
 WORK_DIR=$(mktemp -d) || error "无法创建私有临时目录"
+
+# 安装和单独更新共用一份订阅模板。先验证用户可覆盖的选项，再写入任何部署文件。
+WEB_ROOT="/var/lib/xray-proxy/subscriptions"
+check_subscription_options() {
+    RULES_CDN_PREFIX=${RULES_CDN_PREFIX:-https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release}
+    RULES_CDN_PREFIX=${RULES_CDN_PREFIX%/}
+    [[ "$RULES_CDN_PREFIX" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9_./@%+~-]+)?$ ]] ||
+        error "RULES_CDN_PREFIX 必须是 HTTPS 规则目录地址"
+    CLASH_IPV6=${CLASH_IPV6:-false}
+    [[ "$CLASH_IPV6" == true || "$CLASH_IPV6" == false ]] || error "CLASH_IPV6 只接受 true 或 false"
+}
+
+build_clash_nodes() {
+    local entry CDN_DOMAIN CDN_REST CDN_PORT CDN_TAG labels=""
+    local -a PROXY_BLOCKS=()
+    GROUP_REALITY=""
+    GROUP_TLS=""
+    GROUP_XHTTP=""
+    for entry in "${REALITY_CDNS[@]}"; do
+        CDN_DOMAIN="${entry%%|*}"
+        CDN_REST="${entry#*|}"
+        CDN_PORT="${CDN_REST%%|*}"
+        CDN_TAG="${CDN_REST#*|}"
+        [[ "$CDN_TAG" =~ ^[a-zA-Z0-9_.-]+$ && " $labels " != *" $CDN_TAG "* ]] || error "节点标签不合法或重复"
+        labels="${labels:+$labels }$CDN_TAG"
+
+        PROXY_BLOCKS+=("$(cat <<PROXY
+  - name: "Reality-${CDN_TAG}"
+    type: vless
+    server: ${SERVER_IP}
+    port: ${CDN_PORT}
+    uuid: ${UUID}
+    flow: xtls-rprx-vision
+    tls: true
+    servername: ${CDN_DOMAIN}
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: ${PUBLIC_KEY}
+      short-id: ${SHORT_ID}
+    tcp-opts:
+      fragment:
+        packets: "tlshello"
+        length: "100-200"
+        interval: "10-50"
+    udp: true
+
+  - name: "TLS-${CDN_TAG}"
+    type: vless
+    server: ${SERVER_IP}
+    port: 8443
+    uuid: ${UUID}
+    flow: xtls-rprx-vision
+    tls: true
+    servername: ${CDN_DOMAIN}
+    client-fingerprint: chrome
+    skip-cert-verify: true
+    udp: true
+
+  - name: "XHTTP-${CDN_TAG}"
+    type: vless
+    server: ${SERVER_IP}
+    port: 8880
+    uuid: ${UUID}
+    tls: true
+    network: xhttp
+    servername: ${CDN_DOMAIN}
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: ${PUBLIC_KEY}
+      short-id: ${SHORT_ID}
+    xhttp-opts:
+      path: /xhttp
+      mode: packet-up
+    udp: true
+PROXY
+)")
+        GROUP_REALITY+="      - \"Reality-${CDN_TAG}\""$'\n'
+        GROUP_TLS+="      - \"TLS-${CDN_TAG}\""$'\n'
+        GROUP_XHTTP+="      - \"XHTTP-${CDN_TAG}\""$'\n'
+    done
+    CLASH_PROXIES=$(printf "%s\n" "${PROXY_BLOCKS[@]}")
+}
+
+render_clash() {
+    local provider behavior
+    cat << CLASHEOF
+# xray-proxy-install ${SCRIPT_VERSION}
+mixed-port: 7890
+allow-lan: false
+bind-address: '*'
+mode: rule
+log-level: info
+ipv6: ${CLASH_IPV6}
+external-controller: '127.0.0.1:9090'
+# 延迟测试统一计时 + TCP 并发拨号，降低握手延迟
+unified-delay: true
+tcp-concurrent: true
+# 启用进程匹配，applications 规则集中的 PROCESS-NAME 规则才能生效
+find-process-mode: strict
+# 记住手动选择的节点 + fake-ip 缓存，客户端重启不丢
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+# 仅引导解析和节点解析使用固定 IP。局域网交给系统，DoH 显式指定出口。
+dns:
+  enable: true
+  ipv6: ${CLASH_IPV6}
+  use-hosts: true
+  use-system-hosts: true
+  respect-rules: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - '+.localhost'
+    - '+.lan'
+    - '+.local'
+    - '+.home.arpa'
+    - '+.msftconnecttest.com'
+    - '+.msftncsi.com'
+    - 'captive.apple.com'
+    - 'connectivitycheck.gstatic.com'
+    - 'connectivitycheck.android.com'
+    - '+.pool.ntp.org'
+    - 'time.windows.com'
+    - 'time.apple.com'
+  default-nameserver: [223.5.5.5, 119.29.29.29]
+  proxy-server-nameserver: [223.5.5.5, 119.29.29.29]
+  nameserver:
+    - 'https://1.1.1.1/dns-query#Proxy'
+    - 'https://8.8.8.8/dns-query#Proxy'
+  direct-nameserver: &domestic
+    - 'https://dns.alidns.com/dns-query#DIRECT'
+    - 'https://doh.pub/dns-query#DIRECT'
+  direct-nameserver-follow-policy: true
+  nameserver-policy:
+    '+.localhost': system
+    '+.lan': system
+    '+.local': system
+    '+.home.arpa': system
+    'rule-set:private': system
+    '+.msftconnecttest.com': *domestic
+    '+.msftncsi.com': *domestic
+    'captive.apple.com': *domestic
+    'connectivitycheck.gstatic.com': *domestic
+    'connectivitycheck.android.com': *domestic
+    '+.pool.ntp.org': *domestic
+    'time.windows.com': *domestic
+    'time.apple.com': *domestic
+    '+.cn': *domestic
+    'rule-set:direct': *domestic
+    'rule-set:icloud': *domestic
+    'rule-set:apple': *domestic
+    'rule-set:google': *domestic
+
+proxies:
+${CLASH_PROXIES}
+
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [Auto, Reality, XHTTP, TLS]
+  # 依次检查实际节点。自签 TLS 仅允许手选。
+  - name: Auto
+    type: fallback
+    url: https://www.gstatic.com/generate_204
+    expected-status: 204
+    interval: 300
+    timeout: 5000
+    lazy: true
+    proxies:
+${GROUP_REALITY}${GROUP_XHTTP}  - name: Reality
+    type: select
+    proxies:
+${GROUP_REALITY}  - name: XHTTP
+    type: select
+    proxies:
+${GROUP_XHTTP}  - name: TLS
+    type: select
+    proxies:
+${GROUP_TLS}
+  # PASS 让流量继续匹配后面的业务规则。
+  - {name: 广告拦截, type: select, proxies: [REJECT, PASS]}
+  - {name: AI, type: select, proxies: &remote [Proxy, Reality, XHTTP, TLS, DIRECT]}
+  - {name: Google, type: select, proxies: *remote}
+  - {name: YouTube, type: select, proxies: *remote}
+  - {name: Telegram, type: select, proxies: *remote}
+  - {name: 流媒体, type: select, proxies: *remote}
+  - {name: 电商, type: select, proxies: *remote}
+  - {name: GitHub, type: select, proxies: *remote}
+  - {name: Apple, type: select, proxies: &local [DIRECT, Proxy, Reality, XHTTP, TLS]}
+  - {name: Microsoft, type: select, proxies: *local}
+  - {name: 游戏下载, type: select, proxies: *local}
+  - {name: Google静态, type: select, proxies: *local}
+  - {name: 漏网之鱼, type: select, proxies: [Proxy, DIRECT]}
+
+rule-providers:
+CLASHEOF
+    for provider in reject icloud apple google proxy direct private telegramcidr cncidr lancidr applications; do
+        case "$provider" in
+            *cidr) behavior=ipcidr ;;
+            applications) behavior=classical ;;
+            *) behavior=domain ;;
+        esac
+        cat << PROVIDER
+  ${provider}:
+    type: http
+    behavior: ${behavior}
+    url: "${RULES_CDN_PREFIX}/${provider}.txt"
+    path: ./ruleset/${provider}.yaml
+    interval: 86400
+PROVIDER
+    done
+
+    cat << 'RULES'
+
+rules:
+  # 局域网与系统联网检查不依赖远程规则是否下载成功。
+  - DOMAIN-SUFFIX,localhost,DIRECT
+  - DOMAIN-SUFFIX,lan,DIRECT
+  - DOMAIN-SUFFIX,local,DIRECT
+  - DOMAIN-SUFFIX,home.arpa,DIRECT
+  - DOMAIN-SUFFIX,msftconnecttest.com,DIRECT
+  - DOMAIN-SUFFIX,msftncsi.com,DIRECT
+  - DOMAIN,captive.apple.com,DIRECT
+  - DOMAIN,connectivitycheck.gstatic.com,DIRECT
+  - DOMAIN,connectivitycheck.android.com,DIRECT
+  - DOMAIN-SUFFIX,pool.ntp.org,DIRECT
+  - DOMAIN,time.windows.com,DIRECT
+  - DOMAIN,time.apple.com,DIRECT
+  - DOMAIN,clash.razord.top,DIRECT
+  - DOMAIN,yacd.haishan.me,DIRECT
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
+  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
+  - RULE-SET,lancidr,DIRECT,no-resolve
+  - RULE-SET,private,DIRECT
+  - RULE-SET,applications,DIRECT
+
+  # 只放行指定的购物跳转主机，避免整域放行。
+  - DOMAIN,www.googleadservices.com,电商
+  - DOMAIN,click.linksynergy.com,电商
+  - RULE-SET,reject,广告拦截
+
+  # 细分域名先于所属平台与通用规则。
+  - DOMAIN-SUFFIX,openai.com,AI
+  - DOMAIN-SUFFIX,chatgpt.com,AI
+  - DOMAIN-SUFFIX,oaistatic.com,AI
+  - DOMAIN-SUFFIX,oaiusercontent.com,AI
+  - DOMAIN-SUFFIX,anthropic.com,AI
+  - DOMAIN-SUFFIX,claude.ai,AI
+  - DOMAIN-SUFFIX,claude.com,AI
+  - DOMAIN-SUFFIX,gemini.google.com,AI
+  - DOMAIN-SUFFIX,aistudio.google.com,AI
+  - DOMAIN,generativelanguage.googleapis.com,AI
+  - DOMAIN,copilot.microsoft.com,AI
+  - DOMAIN-SUFFIX,perplexity.ai,AI
+  - DOMAIN-SUFFIX,youtube.com,YouTube
+  - DOMAIN-SUFFIX,youtu.be,YouTube
+  - DOMAIN-SUFFIX,youtube-nocookie.com,YouTube
+  - DOMAIN-SUFFIX,googlevideo.com,YouTube
+  - DOMAIN-SUFFIX,ytimg.com,YouTube
+  - DOMAIN,youtubei.googleapis.com,YouTube
+  - DOMAIN,youtube.googleapis.com,YouTube
+  - DOMAIN-SUFFIX,telegram.org,Telegram
+  - DOMAIN-SUFFIX,telegram.me,Telegram
+  - DOMAIN-SUFFIX,t.me,Telegram
+  - DOMAIN-SUFFIX,telegra.ph,Telegram
+  - RULE-SET,telegramcidr,Telegram,no-resolve
+  - DOMAIN-SUFFIX,netflix.com,流媒体
+  - DOMAIN-SUFFIX,netflix.net,流媒体
+  - DOMAIN-SUFFIX,nflxvideo.net,流媒体
+  - DOMAIN-SUFFIX,nflximg.net,流媒体
+  - DOMAIN-SUFFIX,disneyplus.com,流媒体
+  - DOMAIN-SUFFIX,dssott.com,流媒体
+  - DOMAIN-SUFFIX,spotify.com,流媒体
+  - DOMAIN-SUFFIX,scdn.co,流媒体
+  - DOMAIN-SUFFIX,primevideo.com,流媒体
+  - DOMAIN-SUFFIX,amazon.com,电商
+  - DOMAIN-SUFFIX,amazon.co.jp,电商
+  - DOMAIN-SUFFIX,amazon.co.uk,电商
+  - DOMAIN-SUFFIX,amazon.de,电商
+  - DOMAIN-SUFFIX,ebay.com,电商
+  - DOMAIN-SUFFIX,etsy.com,电商
+  - DOMAIN-SUFFIX,shopify.com,电商
+  - DOMAIN-SUFFIX,myshopify.com,电商
+  - DOMAIN-SUFFIX,paypal.com,电商
+  - DOMAIN-SUFFIX,paypalobjects.com,电商
+  - DOMAIN-SUFFIX,github.com,GitHub
+  - DOMAIN-SUFFIX,github.io,GitHub
+  - DOMAIN-SUFFIX,githubassets.com,GitHub
+  - DOMAIN-SUFFIX,githubusercontent.com,GitHub
+  - DOMAIN-SUFFIX,steamcontent.com,游戏下载
+  - DOMAIN-SUFFIX,steamserver.net,游戏下载
+  - DOMAIN-SUFFIX,steamusercontent.com,游戏下载
+  - DOMAIN-SUFFIX,download.epicgames.com,游戏下载
+  - DOMAIN-SUFFIX,windowsupdate.com,Microsoft
+  - DOMAIN-SUFFIX,windowsupdate.microsoft.com,Microsoft
+  - DOMAIN-SUFFIX,download.microsoft.com,Microsoft
+  - DOMAIN-SUFFIX,office.com,Microsoft
+  - DOMAIN-SUFFIX,microsoft.com,Microsoft
+  - DOMAIN-SUFFIX,microsoftonline.com,Microsoft
+  - DOMAIN-SUFFIX,apple.com,Apple
+  - DOMAIN-SUFFIX,icloud.com,Apple
+  - RULE-SET,icloud,Apple
+  - RULE-SET,apple,Apple
+  - RULE-SET,google,Google静态
+  - DOMAIN-SUFFIX,google.com,Google
+  - DOMAIN-SUFFIX,googleapis.com,Google
+  - DOMAIN-SUFFIX,gstatic.com,Google
+  - DOMAIN-SUFFIX,googleusercontent.com,Google
+
+  - DOMAIN-SUFFIX,cn,DIRECT
+  - RULE-SET,proxy,Proxy
+  - RULE-SET,direct,DIRECT
+  # 已知 IP 才检查网段，避免对剩余每个域名额外发起一次 DNS 查询。
+  - RULE-SET,cncidr,DIRECT,no-resolve
+  - MATCH,漏网之鱼
+RULES
+}
+
+# 从同一安装生成的 VLESS 清单重建节点，须与原 YAML 的节点区逐字相同。
+# 不 source 旧环境文件，也不调用安装器、包管理器或任何服务命令。
+update_subscription() {
+    local target="$WEB_ROOT/clash.yaml" nodes="$WEB_ROOT/nodes.txt" env_file=/etc/proxy-manager.env
+    local file line pattern existing backup SERVER_IP UUID PUBLIC_KEY SHORT_ID
+    local -a REALITY_CDNS=()
+    [[ ! -L /var/lib/xray-proxy && ! -L "$WEB_ROOT" ]] || error "订阅目录不能是符号链接"
+    for file in "$env_file" "$target" "$nodes"; do
+        [[ -f "$file" && ! -L "$file" ]] || error "受管文件缺失或为符号链接: $file"
+    done
+    grep -Fxq "WEB_ROOT=\"$WEB_ROOT\"" "$env_file" || error "非受管订阅目录"
+    grep -Fxq 'NODE_TYPES="Reality TLS XHTTP"' "$env_file" || error "不支持此节点组合"
+
+    # 仅在用户没有显式传入选项时继承旧设置。
+    if [[ -z "$RULES_CDN_PREFIX" ]]; then
+        RULES_CDN_PREFIX=$(sed -n 's|^    url: "\(https://[^"]*\)/reject.txt"$|\1|p' "$target")
+    fi
+    if [[ -z "$CLASH_IPV6" ]]; then
+        CLASH_IPV6=$(sed -n 's/^ipv6: //p' "$target")
+    fi
+    check_subscription_options
+
+    pattern='^vless://([0-9a-fA-F-]+)@([0-9.]+):([0-9]+)\?type=tcp&security=reality'
+    pattern+='&pbk=([A-Za-z0-9_-]+)&sid=([0-9a-fA-F]+)&sni=([A-Za-z0-9.-]+)&[^#]+#Reality-([a-zA-Z0-9_.-]+)$'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ $pattern ]] || continue
+        UUID=${BASH_REMATCH[1]}
+        SERVER_IP=${BASH_REMATCH[2]}
+        PUBLIC_KEY=${BASH_REMATCH[4]}
+        SHORT_ID=${BASH_REMATCH[5]}
+        REALITY_CDNS+=("${BASH_REMATCH[6]}|${BASH_REMATCH[3]}|${BASH_REMATCH[7]}")
+    done < "$nodes"
+    (( ${#REALITY_CDNS[@]} )) || error "没有找到支持的节点，原订阅未改动"
+    build_clash_nodes
+    existing=$(sed -n '/^proxies:$/,/^proxy-groups:$/p' "$target" | sed '1d;$d')
+    [[ "$existing" == "$CLASH_PROXIES" ]] || error "Clash 和 VLESS 节点不一致，原订阅未改动"
+
+    umask 077
+    render_clash > "$WORK_DIR/clash.yaml"
+    if cmp -s "$target" "$WORK_DIR/clash.yaml"; then
+        log "订阅已是最新版本 $SCRIPT_VERSION"
+        return 0
+    fi
+
+    # 在同一文件系统准备文件，避免客户端读到半份订阅。备份置于站点目录外。
+    STAGED_SUB=$(mktemp "$WEB_ROOT/.clash.XXXXXXXX")
+    cp -p "$target" "$STAGED_SUB"
+    cat "$WORK_DIR/clash.yaml" > "$STAGED_SUB"
+    backup=$(mktemp "/var/lib/xray-proxy/clash.yaml.backup.XXXXXXXX")
+    cat "$target" > "$backup"
+    mv -f "$STAGED_SUB" "$target"
+    STAGED_SUB=""
+    log "Clash 订阅已更新至 $SCRIPT_VERSION，备份: $backup"
+    log "请在客户端刷新原订阅。节点和服务未更改。"
+}
+
+if (( UPDATE_SUB )); then
+    update_subscription
+    DEPLOY_SUCCESS=1
+    exit 0
+fi
+if [[ -f /etc/proxy-manager.env ]] && grep -qE '^SCRIPT_VERSION="[^"]+-isolated"$' /etc/proxy-manager.env; then
+    error "检测到独立部署，禁止覆盖安装。仅更新订阅请使用 --update-subscription"
+fi
+check_subscription_options
 
 # ============================================
 # 部署参数（单一事实源：端口/域名/节点名全部由此派生）
@@ -1438,7 +1838,6 @@ log "Xray 配置预检通过"
 step "生成 Clash 订阅配置"
 
 # 订阅不能放在其他站点的文档根目录。仅 Nginx 工作进程组可读两个 HTTP 响应文件。
-WEB_ROOT="/var/lib/xray-proxy/subscriptions"
 [[ ! -L /var/lib/xray-proxy && ! -L "$WEB_ROOT" ]] || error "订阅目录不能是符号链接"
 (umask 022; mkdir -p "$WEB_ROOT")
 # user 指令可指定额外的组，省略时使用该用户的主组。
@@ -1458,281 +1857,8 @@ if [ -d /etc/nginx/http.d ]; then
     NGINX_CONF_DIR="/etc/nginx/http.d"
 fi
 
-# ============================================
-# 循环生成节点：REALITY_CDNS 中每个伪装 CDN x 3 种网络类型（当前默认 1 个 CDN = 3 个节点）
-# 节点命名: <类型>-<CDN标签>（如 Reality-Apple-SWDIST），同类型节点归入对应分组
-# ============================================
-PROXY_BLOCKS=()
-GROUP_REALITY=""
-GROUP_TLS=""
-GROUP_XHTTP=""
-for entry in "${REALITY_CDNS[@]}"; do
-    CDN_DOMAIN="${entry%%|*}"
-    CDN_REST="${entry#*|}"
-    CDN_PORT="${CDN_REST%%|*}"
-    CDN_TAG="${CDN_REST#*|}"
-
-    PROXY_BLOCKS+=("$(cat <<PROXY
-  - name: "Reality-${CDN_TAG}"
-    type: vless
-    server: ${SERVER_IP}
-    port: ${CDN_PORT}
-    uuid: ${UUID}
-    flow: xtls-rprx-vision
-    tls: true
-    servername: ${CDN_DOMAIN}
-    client-fingerprint: chrome
-    reality-opts:
-      public-key: ${PUBLIC_KEY}
-      short-id: ${SHORT_ID}
-    tcp-opts:
-      fragment:
-        packets: "tlshello"
-        length: "100-200"
-        interval: "10-50"
-    udp: true
-
-  - name: "TLS-${CDN_TAG}"
-    type: vless
-    server: ${SERVER_IP}
-    port: 8443
-    uuid: ${UUID}
-    flow: xtls-rprx-vision
-    tls: true
-    servername: ${CDN_DOMAIN}
-    client-fingerprint: chrome
-    skip-cert-verify: true
-    udp: true
-
-  - name: "XHTTP-${CDN_TAG}"
-    type: vless
-    server: ${SERVER_IP}
-    port: 8880
-    uuid: ${UUID}
-    tls: true
-    network: xhttp
-    servername: ${CDN_DOMAIN}
-    client-fingerprint: chrome
-    reality-opts:
-      public-key: ${PUBLIC_KEY}
-      short-id: ${SHORT_ID}
-    xhttp-opts:
-      path: /xhttp
-      mode: packet-up
-    udp: true
-PROXY
-)")
-    GROUP_REALITY+="      - \"Reality-${CDN_TAG}\""$'\n'
-    GROUP_TLS+="      - \"TLS-${CDN_TAG}\""$'\n'
-    GROUP_XHTTP+="      - \"XHTTP-${CDN_TAG}\""$'\n'
-done
-CLASH_PROXIES=$(printf "%s\n" "${PROXY_BLOCKS[@]}")
-
-# 分流规则集下载源（默认 jsdelivr CDN）
-# 国内网络拉取规则失败时，可在部署前修改此变量为其他源，例如：
-#   RULES_CDN_PREFIX="https://raw.githubusercontent.com/Loyalsoldier/clash-rules@release"
-#   RULES_CDN_PREFIX="https://mirror.ghproxy.com/https://raw.githubusercontent.com/Loyalsoldier/clash-rules@release"
-RULES_CDN_PREFIX="${RULES_CDN_PREFIX:-https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release}"
-
-cat > "$WEB_ROOT/clash.yaml" << CLASHEOF
-mixed-port: 7890
-allow-lan: false
-bind-address: '*'
-mode: rule
-log-level: info
-external-controller: '127.0.0.1:9090'
-# 延迟测试统一计时 + TCP 并发拨号，降低握手延迟
-unified-delay: true
-tcp-concurrent: true
-# 全局 uTLS 指纹（无需每个节点单独指定）
-global-client-fingerprint: chrome
-# 启用进程匹配，applications 规则集中的 PROCESS-NAME 规则才能生效
-find-process-mode: strict
-# 记住手动选择的节点 + fake-ip 缓存，客户端重启不丢
-profile:
-  store-selected: true
-  store-fake-ip: true
-
-# ============================================
-# DNS 优化 (Clash Meta / mihomo)
-# - fake-ip 模式加速建连，避免 DNS 污染导致连错 IP
-# - 国内域名走阿里/腾讯/114 公共 DNS，解析快
-# - fallback 用明文 UDP（1.1.1.1/8.8.8.8）：respect-rules: true 会让 DNS
-#   查询的「连接方式」遵循分流规则——1.1.1.1/8.8.8.8 不命中 cncidr/GEOIP,CN
-#   → 落到规则链末尾的 MATCH,Proxy → DNS 查询经代理隧道发出，明文被隧道
-#   加密保护，无需 DoH 二次加密（省一次 TLS 握手，且无 dns.google 解析依赖）。
-#   ⚠ 隐患：此方案依赖 MATCH,Proxy 兜底。切勿将 1.1.1.1/8.8.8.8 加入
-#      DIRECT/IP-CIDR 规则，否则 DNS 查询将明文直连被 GFW 投毒，被墙域名
-#      会拿到假 IP 导致代理连失败。若改规则后无法保证，请改回 DoH 更稳妥。
-# - fallback-filter 按 GeoIP/geosite 判定，被墙域名强制走 fallback
-# ============================================
-dns:
-    enable: true
-    ipv6: false
-    default-nameserver: [223.5.5.5, 119.29.29.29, 114.114.114.114]
-    enhanced-mode: fake-ip
-    fake-ip-range: 198.18.0.1/16
-    # fake-ip-filter：以下域名返回真实 IP（不走 fake-ip），防止 Windows NCSI
-    # 网络连通性检测误判"无法访问 Internet"（TUN 模式关闭后缓存的 fake-ip 失效）
-    fake-ip-filter:
-      - "*.lan"
-      - "*.local"
-      - "+.msftconnecttest.com"
-      - "+.msftncsi.com"
-      - "+.apple.com"
-      - "+.icloud.com"
-    use-hosts: true
-    respect-rules: true
-    proxy-server-nameserver: [223.5.5.5, 119.29.29.29, 114.114.114.114]
-    nameserver: [223.5.5.5, 119.29.29.29, 114.114.114.114]
-    fallback: [1.1.1.1, 8.8.8.8]
-    fallback-filter: { geoip: true, geoip-code: CN, geosite: [gfw], ipcidr: [240.0.0.0/4], domain: [+.google.com, +.facebook.com, +.youtube.com] }
-
-proxies:
-${CLASH_PROXIES}
-
-proxy-groups:
-  # 主入口：在三种网络类型分组之间切换（仅手动选择，无 url-test/fallback）
-  - name: Proxy
-    type: select
-    proxies:
-      - Reality
-      - TLS
-      - XHTTP
-  # Reality 主力组（推荐）
-  - name: Reality
-    type: select
-    proxies:
-${GROUP_REALITY}  # TLS 备用组（自签证书）
-  - name: TLS
-    type: select
-    proxies:
-${GROUP_TLS}  # XHTTP 组（Reality 安全层，CDN 兼容）
-  - name: XHTTP
-    type: select
-    proxies:
-${GROUP_XHTTP}
-
-# ============================================
-# Rule Providers (Loyalsoldier/clash-rules)
-# 与官方 README 完全一致的 13 个规则集（含 gfw / tld-not-cn），自动更新无需手动维护
-# URL 前缀可通过 RULES_CDN_PREFIX 覆盖（见上方变量定义），文件结构不变
-# ============================================
-rule-providers:
-  reject:
-    type: http
-    behavior: domain
-    url: "${RULES_CDN_PREFIX}/reject.txt"
-    path: ./ruleset/reject.yaml
-    interval: 86400
-
-  icloud:
-    type: http
-    behavior: domain
-    url: "${RULES_CDN_PREFIX}/icloud.txt"
-    path: ./ruleset/icloud.yaml
-    interval: 86400
-
-  apple:
-    type: http
-    behavior: domain
-    url: "${RULES_CDN_PREFIX}/apple.txt"
-    path: ./ruleset/apple.yaml
-    interval: 86400
-
-  google:
-    type: http
-    behavior: domain
-    url: "${RULES_CDN_PREFIX}/google.txt"
-    path: ./ruleset/google.yaml
-    interval: 86400
-
-  proxy:
-    type: http
-    behavior: domain
-    url: "${RULES_CDN_PREFIX}/proxy.txt"
-    path: ./ruleset/proxy.yaml
-    interval: 86400
-
-  direct:
-    type: http
-    behavior: domain
-    url: "${RULES_CDN_PREFIX}/direct.txt"
-    path: ./ruleset/direct.yaml
-    interval: 86400
-
-  private:
-    type: http
-    behavior: domain
-    url: "${RULES_CDN_PREFIX}/private.txt"
-    path: ./ruleset/private.yaml
-    interval: 86400
-
-  gfw:
-    type: http
-    behavior: domain
-    url: "${RULES_CDN_PREFIX}/gfw.txt"
-    path: ./ruleset/gfw.yaml
-    interval: 86400
-
-  tld-not-cn:
-    type: http
-    behavior: domain
-    url: "${RULES_CDN_PREFIX}/tld-not-cn.txt"
-    path: ./ruleset/tld-not-cn.yaml
-    interval: 86400
-
-  telegramcidr:
-    type: http
-    behavior: ipcidr
-    url: "${RULES_CDN_PREFIX}/telegramcidr.txt"
-    path: ./ruleset/telegramcidr.yaml
-    interval: 86400
-
-  cncidr:
-    type: http
-    behavior: ipcidr
-    url: "${RULES_CDN_PREFIX}/cncidr.txt"
-    path: ./ruleset/cncidr.yaml
-    interval: 86400
-
-  lancidr:
-    type: http
-    behavior: ipcidr
-    url: "${RULES_CDN_PREFIX}/lancidr.txt"
-    path: ./ruleset/lancidr.yaml
-    interval: 86400
-
-  applications:
-    type: http
-    behavior: classical
-    url: "${RULES_CDN_PREFIX}/applications.txt"
-    path: ./ruleset/applications.yaml
-    interval: 86400
-
-# ============================================
-# Rules (白名单模式，未命中规则走代理)
-# 规则条目与顺序严格对齐 Loyalsoldier 官方白名单模式；
-# 官方示例中的 PROXY 对应本配置的 Proxy 分组（上方 proxy-groups 已定义）
-# ============================================
-rules:
-  - RULE-SET,applications,DIRECT
-  - DOMAIN,clash.razord.top,DIRECT
-  - DOMAIN,yacd.haishan.me,DIRECT
-  - RULE-SET,private,DIRECT
-  - RULE-SET,reject,REJECT
-  - RULE-SET,icloud,DIRECT
-  - RULE-SET,apple,DIRECT
-  - RULE-SET,google,Proxy
-  - RULE-SET,proxy,Proxy
-  - RULE-SET,direct,DIRECT
-  - RULE-SET,lancidr,DIRECT
-  - RULE-SET,cncidr,DIRECT
-  - RULE-SET,telegramcidr,Proxy
-  - GEOIP,LAN,DIRECT
-  - GEOIP,CN,DIRECT
-  - MATCH,Proxy
-CLASHEOF
+build_clash_nodes
+render_clash > "$WEB_ROOT/clash.yaml"
 
 # ============================================
 # 生成 VLESS 通用订阅（nodes.txt）
@@ -2458,7 +2584,7 @@ echo -e "${GREEN}订阅文件:${NC}  ${WEB_ROOT}/clash.yaml"
 echo -e "${GREEN}VLESS 文件:${NC}  ${WEB_ROOT}/nodes.txt"
 echo ""
 echo -e "${CYAN}========== 节点信息 (共 $(( ${#REALITY_CDNS[@]} * 3 )) 个) ==========${NC}"
-echo -e "${YELLOW}主组 Proxy 下分 Reality / TLS / XHTTP 三个分组，每组 ${#REALITY_CDNS[@]} 个节点${NC}"
+echo -e "${YELLOW}Proxy 默认 Auto（Reality → XHTTP），可手选 Reality / XHTTP / 自签 TLS，每组 ${#REALITY_CDNS[@]} 个节点${NC}"
 echo ""
 echo -e "${GREEN}[Reality 组 - 主力推荐]${NC}"
 for entry in "${REALITY_CDNS[@]}"; do

@@ -4,12 +4,12 @@
 
 [中文](README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v4.5.8-blue)
+![Version](https://img.shields.io/badge/version-v4.6.0-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e-commerce networks (v4.5.8). BBR optimization, auto Swap, Clash subscription, multi-distro support. Fragment splitting takes effect on the client subscription side only; the server no longer keeps an invalid fragment config.
+VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e-commerce networks (v4.6.0). BBR optimization, auto Swap, Clash subscription, multi-distro support. Fragment splitting takes effect on the client subscription side only; the server no longer keeps an invalid fragment config.
 
 </div>
 
@@ -41,6 +41,19 @@ VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e
 - Kernel 4.9+ recommended (for BBR)
 - Open ports in your cloud security group: **443**, **8443**, **8880**, **10707**
 - Install `curl` before running the script. It checks the public IPv4 address before installing dependencies.
+
+### Update only the subscription
+
+For v4.5.8 standard and isolated installations, download and inspect the current script first. **Older installers ignore unknown arguments.** Check that the help output includes `--update-subscription` before running the update.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh -o install.sh &&
+bash install.sh --help | grep -q -- '--update-subscription' && bash install.sh --update-subscription
+```
+
+This updates only `clash.yaml`. It preserves the URL, nodes, keys, VLESS files and manager version without restarting services. The updater stops if managed files are missing, a path is a symlink, or the node block differs from the one reconstructed from VLESS. Isolated installations reject a full reinstall.
+
+The update replaces any custom DNS, groups and rules. When the content changes, the original is saved outside the web root at `/var/lib/xray-proxy/clash.yaml.backup.*` with mode `0600`. Backups contain credentials and survive uninstallation. Protect them and remove them when no longer needed. Refresh the existing subscription in your client. If it remembers your previous selection, choose `Auto` under `Proxy` to enable failover.
 
 ### Option 1: One-Click Install (Recommended)
 
@@ -87,12 +100,12 @@ bash install.sh
 - **Multi-protocol nodes**: Reality+Vision (primary/anti-detection), VLESS+TLS (backup), XHTTP+Reality (CDN-compatible); Fragment splitting is applied in the generated Clash subscription
 - **Single-domain, single-port Reality**: Default fronting target is `updates.cdn-apple.com:443`. The server only exposes one real Apple software-update CDN certificate on 443, avoiding the strong active-probing signature of multi-port/multi-site setups
 - **Dest preflight at deploy time**: Step 7 uses `openssl s_client -tls1_3 -alpn h2` to verify the target. Failing domains are dropped; if all fail, the script auto-falls back through the backup pool. If the pool also fails, it warns and continues without blocking deployment
-- **DNS optimization**: Client-side fake-ip + fallback-filter anti-pollution; server-side Xray built-in DoH resolution
+- **Client DNS** uses fake IPs, system resolution for local names, and separate direct and proxied DoH upstreams.
 - **Auto BBR optimization**: Intelligently calculates TCP buffer and connection queue parameters based on user-input bandwidth (Mbps) using a 100ms RTT formula
 - **Swap configuration**: Interactive mode asks whether to configure and how much (MB), recommended at 2× physical RAM; unattended mode (-y) skips entirely (creation failure in containers does not abort deployment)
 - **Clash subscription**: Auto-generates Clash Meta format subscription via Nginx HTTP endpoint
 - **VLESS universal subscription**: Also generates base64-encoded `vless://` links (`nodes.txt` / `<sub-path>-vless` endpoint) for clients that do not support Clash Meta YAML (v2rayN/v2rayNG/Shadowrocket legacy versions)
-- **Smart routing rules**: Powered by [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules) (⭐ ~27.6k), auto-updated daily, whitelist mode with precise geo-routing
+- **Routing** offers service selectors, automatic failover and an ad filter. The client refreshes [Loyalsoldier rules](https://github.com/Loyalsoldier/clash-rules) daily.
 - **Auto certificates**: ECC P-256 self-signed certs (SAN covers all camouflage domains) with secure permission handling
 - **Pinned version**: Xray-core installed at a fixed version (v26.3.27), auto-fallback to latest on failure
 - **Config pre-check**: jq JSON validation + `xray run -test` semantic check before starting services
@@ -176,7 +189,7 @@ This release uses a **single-domain, single-port Reality** design: the default f
 - **Reality**: Single-domain, single-port — a probe only sees the real Apple software-update CDN certificate on 443. Default dest supports TLS1.3 + h2 with a clean certificate chain (Apple enterprise CA)
 - **Vision**: XTLS Vision flow control for high performance
 - **XHTTP**: HTTP/2-based XHTTP transport + Reality security layer (no self-signed cert needed), supports CDN relay
-- **Proxy group**: Proxy → Reality / TLS / XHTTP sub-groups, manual `select` only — no url-test or fallback
+- **Proxy group** defaults to `Auto`, preferring Reality and falling back to XHTTP. All three protocol groups remain available for manual selection.
 
 ## Reality Dest Selection & Self-Healing
 
@@ -202,44 +215,33 @@ This mechanism lets the script self-heal when the default domain becomes unavail
 
 ## Routing Rules
 
-The generated Clash subscription uses [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules) (⭐ ~27.6k), one of the most popular and well-maintained Clash rule sets.
+Import the full YAML profile in Mihomo to use the routing and DNS policies. Clients that import individual VLESS links use their own settings.
 
-| Rule Provider | Category | Behavior |
-|--------------|----------|----------|
-| `reject` | Ads, trackers, malware | REJECT |
-| `private` | Private/LAN IPs, internal domains | DIRECT |
-| `direct` | China mainland domains & IPs | DIRECT |
-| `lancidr` | LAN CIDR ranges | DIRECT |
-| `cncidr` | China CIDR ranges | DIRECT |
-| `proxy` | Foreign/blocked domains | Proxy |
-| `apple` | Apple services | DIRECT |
-| `google` | Google services | Proxy |
-| `icloud` | iCloud services | DIRECT |
-| `telegramcidr` | Telegram IP ranges | Proxy |
-| `applications` | App-level process rules | DIRECT |
+| Selector | Default | Options |
+| --- | --- | --- |
+| `Proxy` | `Auto` tries Reality nodes first, then XHTTP | Checks every 300 seconds while active. Self-signed TLS requires manual selection |
+| AI, Google, YouTube, Telegram, 流媒体 (streaming), 电商 (shopping), GitHub | Follow `Proxy` | Select a protocol or a direct connection per group |
+| Apple, Microsoft, 游戏下载 (game downloads), Google静态 (Google resources) | Direct | Switch to a proxy as needed. Google静态 uses the upstream `google` list |
+| 广告拦截 (ad blocking) | `REJECT` | Choose `PASS` to continue to the next matching rule |
+| 漏网之鱼 (unmatched traffic) | Follow `Proxy` | Optionally use a direct connection |
 
-**Key features:**
-- Designed for **Clash Meta (mihomo)** kernel
-- Compatible with Clash Verge Rev, mihomo Party, OpenClash (mihomo kernel), Shadowrocket (recent versions), Stash, etc. **Clash for Windows has been archived and does not support Reality/XHTTP/fragment — do not use it.**
-- **Auto-updated every 24 hours** (rolling interval from the client's first fetch, not a fixed time of day)
-- Reliable data sources: v2ray-rules-dat, domain-list-community, China IP list
-- **Whitelist mode**: unmatched traffic defaults to proxy (MATCH=Proxy), ensuring all blocked sites go through the proxy
-
-> The subscription URL is served over HTTP on port `10707` by default. For HTTPS, you can put Nginx/Caddy behind with a valid certificate.
-
-> **Configurable rule source**: The default rule source is the jsdelivr CDN. If rule fetching fails on your network, edit the `RULES_CDN_PREFIX` variable at the top of `install.sh` — switch to GitHub direct (`https://raw.githubusercontent.com/Loyalsoldier/clash-rules@release`) or a ghproxy mirror, then redeploy.
+- Local networks, connectivity checks and time services take priority. For shopping redirects, the exact hosts `www.googleadservices.com` and `click.linksynergy.com` go to the shopping group before the ad filter.
+- Service groups cover common domains. Gemini and Copilot take priority over their parent platforms, as do YouTube APIs. These protocols share one server, so failover cannot recover from a server outage.
+- The profile includes key domains and common private networks. Clients refresh 11 [Loyalsoldier rule sets](https://github.com/Loyalsoldier/clash-rules) every 24 hours. Rules relying on remote lists may be incomplete if the initial download fails. Network rules match known IPs without triggering DNS lookups, so unlisted domestic domains can reach the unmatched selector.
+- The default source is jsDelivr. Set `RULES_CDN_PREFIX=https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release` or specify a trusted HTTPS directory containing the same files when installing or updating.
 
 ## DNS Optimization
 
-### Client-side (Clash Meta / mihomo)
+### Client (Mihomo)
 
-- **fake-ip mode** (198.18.0.1/16): Faster connection setup; avoids connecting to poisoned IPs
-- **fake-ip-filter**: Windows NCSI detection domains (msftconnecttest.com) and Apple service domains always get real IPs, preventing Windows from falsely reporting "No internet access" after TUN mode is disabled
-- **Domestic nameservers**: 223.5.5.5 / 119.29.29.29 / 114.114.114.114 (plain UDP, fast resolution)
-- **Fallback**: `1.1.1.1` / `8.8.8.8` (plain UDP)
-- **fallback-filter**: GeoIP CN + geosite:gfw + 240.0.0.0/4 + specified domains (google/facebook/youtube) — blocked domains forced to fallback
-- **respect-rules**: DNS queries follow the same routing rules as traffic. `1.1.1.1`/`8.8.8.8` does not match cncidr/GEOIP,CN → falls through to `MATCH,Proxy` at the end of the rule chain → DNS queries are sent through the proxy tunnel, where plain UDP is encrypted by the tunnel — no need for DoH double encryption (saves one TLS handshake, and no `dns.google` resolution dependency). **Caveat: this setup relies on the `MATCH,Proxy` fallback. Never add `1.1.1.1`/`8.8.8.8` to DIRECT/IP-CIDR rules, otherwise DNS queries will go plaintext direct and be poisoned by the GFW. If you cannot guarantee this after rule changes, switch back to DoH for safety.**
-- **proxy-server-nameserver**: Proxy node domain resolution uses domestic DNS to avoid loops
+| Lookup | Default upstream |
+| --- | --- |
+| Private names, `.lan`, `.local`, `.home.arpa` | System DNS |
+| `.cn`, the direct list, Apple, iCloud, Google resources, connectivity checks and direct connections | AliDNS and Tencent DoH via `DIRECT` |
+| Other default lookups | Cloudflare and Google DoH via `Proxy` |
+| Resolver bootstrap and proxy hostnames | Plain DNS at `223.5.5.5` and `119.29.29.29` |
+
+In fake-IP mode, local suffixes, Windows, Apple and Android connectivity checks and common time services return real addresses. DNS policies match domains and can remain in effect after a manual change of service group. Client IPv6 defaults to off. To enable it, run `CLASH_IPV6=true bash install.sh --update-subscription`. The updater retains the previous rule source and IPv6 setting unless overridden. The Xray outbound policy stays unchanged.
 
 ### Server-side (Xray)
 
@@ -298,7 +300,7 @@ The script generates two subscription formats — choose by client type:
 > **Note**:
 > - The Clash subscription is **Clash Meta YAML format** — legacy v2rayN/v2rayNG cannot import it directly; use the VLESS universal subscription endpoint (with `-vless` suffix) instead
 > - TLS (8443) nodes use self-signed certificates — enable **skip-cert-verify** in your client (the VLESS link already includes `allowInsecure=1`)
-> - XHTTP (8880) nodes use the Reality security layer — no skip-cert-verify needed, but requires a recent mihomo/Clash Meta kernel (≥ 2024.1)
+> - XHTTP (8880) requires an XHTTP-capable Mihomo core. Local configuration checks cover v1.19.33 and v1.19.35.
 > - Reality (443) nodes require no extra settings
 
 ## System Tuning Parameters
@@ -350,6 +352,12 @@ Auto-installed packages:
 - **Config pre-check**: jq JSON validation + `xray run -test` semantic check; aborts and rolls back on failure; Reality dest is additionally preflighted for TLS1.3 + h2 in Step 7 with automatic fallback
 
 ## Version History
+
+### v4.6.0
+
+- Added `--update-subscription` to back up and refresh Clash profiles independently. The installer refuses full reinstalls over isolated deployments and exits on unknown arguments.
+- Updated DNS policies, connectivity checks, failover and service selectors. Added an ad switch and removed unused providers and the obsolete global fingerprint setting.
+- Added profile parsing, update protection, multiple-node tests and optional Mihomo checks.
 
 ### v4.5.8
 
@@ -514,7 +522,7 @@ proxy-manager uninstall
 
 ## Local tests
 
-Run as an unprivileged Linux user with Bash, Python 3.9+, jq, OpenSSL and standard command-line tools. When Nginx is installed, the suite also checks HTTP responses over loopback.
+Run as an unprivileged Linux user with Bash, Python 3.9+, PyYAML, jq, OpenSSL and standard command-line tools. When Nginx is installed, the suite also checks HTTP responses over loopback. When `mihomo` is on PATH, the suite checks both IPv4 and IPv6 profiles with `mihomo -t`.
 
 ```bash
 bash -n install.sh

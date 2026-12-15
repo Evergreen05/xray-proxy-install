@@ -4,12 +4,12 @@
 
 **中文** · [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v4.5.8-blue)
+![Version](https://img.shields.io/badge/version-v4.6.0-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本（v4.5.8），支持自动 BBR 优化、自动 Swap 配置、Clash 订阅生成、多发行版兼容。Fragment 分片仅在客户端订阅侧生效，服务端不再保留无效 fragment 配置。
+VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本（v4.6.0），支持自动 BBR 优化、自动 Swap 配置、Clash 订阅生成、多发行版兼容。Fragment 分片仅在客户端订阅侧生效，服务端不再保留无效 fragment 配置。
 
 </div>
 
@@ -43,6 +43,19 @@ VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本�
 - 内核建议 4.9+（启用 BBR 拥塞控制）
 - 云服务器安全组放行端口：**443**、**8443**、**8880**、**10707**
 - 系统需预装 `curl`，脚本在安装依赖之前就会用它获取公网 IPv4 地址
+
+### 已安装用户只更新订阅
+
+已有 v4.5.8 标准版或独立版时，请先下载并检查新版脚本。**旧脚本会忽略未知参数**，务必确认帮助中列出了 `--update-subscription` 再执行。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh -o install.sh &&
+bash install.sh --help | grep -q -- '--update-subscription' && bash install.sh --update-subscription
+```
+
+此模式只替换 `clash.yaml`，保留订阅地址、节点、密钥、VLESS 文件和管理脚本版本，无需重启服务。它会核对两份订阅里的节点。缺少受管文件、节点不一致或发现符号链接时退出。独立版会拒绝普通覆盖安装。
+
+更新会覆盖手改的 DNS、分组和规则。内容有变化时，脚本先将原文件备份到站点目录之外的 `/var/lib/xray-proxy/clash.yaml.backup.*`，权限为 `0600`。备份含节点凭据，卸载后仍会保留，请妥善保管并按需清理。完成后在客户端刷新原订阅，若客户端记住了上次选择，请手动将 `Proxy` 切到 `Auto`。
 
 ### 方式一：一键安装（推荐）
 
@@ -89,12 +102,12 @@ bash install.sh
 - **多协议节点**：Reality+Vision（主力/防探测）、VLESS+TLS（备用）、XHTTP+Reality（CDN兼容）；Fragment 分片在客户端订阅配置中生效
 - **单域名单端口 Reality**：默认伪装目标为 `updates.cdn-apple.com:443`，一机仅暴露一个真实存在的苹果系统更新 CDN 证书，避免多端口/多公司站点被主动探测识别
 - **dest 部署时自动预检**：Step 7 用 `openssl s_client -tls1_3 -alpn h2` 实测目标，不满足则剔除；全部失败时从备用池自动替补；仍失败则告警继续部署不阻断
-- **DNS 优化**：Clash 端 fake-ip + fallback-filter 防污染；服务端 Xray 内置 DoH 解析
+- **客户端 DNS** 使用 fake-ip。局域网交给系统解析，国内与其他域名分别使用直连和代理 DoH。
 - **自动 BBR 优化**：根据用户输入的带宽（Mbps）智能计算 TCP 缓冲区和连接队列参数（100ms RTT 公式）
 - **Swap 配置**：交互模式下询问是否配置及大小（MB），推荐值为物理内存 2 倍；无人值守模式跳过（容器环境创建失败不中断部署）
 - **Clash 订阅**：自动生成 Clash Meta 格式订阅文件，通过 Nginx 提供 HTTP 下载端点
 - **VLESS 通用订阅**：同时生成 `vless://` 链接的 base64 订阅（`nodes.txt` / `<sub-path>-vless` 端点），兼容 v2rayN/v2rayNG/Shadowrocket 旧版等不支持 Clash Meta YAML 的客户端
-- **智能分流规则**：基于 [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)（⭐ ~27.6k），每日自动更新，白名单模式精确国内外分流
+- **分流规则** 支持按服务选路、自动回退和广告开关，客户端每天更新 [Loyalsoldier 规则](https://github.com/Loyalsoldier/clash-rules)。
 - **自动证书**：ECC P-256 自签名证书（SAN 覆盖全部伪装域名），安全权限设置
 - **版本固定**：Xray-core 固定版本安装（v26.3.27），失败自动回退最新版
 - **配置预检**：部署时 jq 验证 JSON + `xray run -test` 语义校验，不合格不启动
@@ -178,7 +191,7 @@ bash install.sh
 - **Reality**：单域名单端口，探测者只能看到 443 上苹果系统更新 CDN 的真实证书；默认 dest 支持 TLS1.3 + h2，证书链干净（Apple 企业 CA）
 - **Vision**：XTLS Vision 流控，提供高性能代理
 - **XHTTP**：基于 HTTP/2 的 XHTTP 传输 + Reality 安全层（无需自签证书），支持 CDN 中转
-- **订阅分组**：Proxy → Reality / TLS / XHTTP 三个子分组，仅手动 `select`，不含 url-test 与 fallback
+- **订阅分组** 主组 `Proxy` 默认选择 `Auto`，先使用 Reality，故障时尝试 XHTTP。三个手动组仍可单独选择。
 
 ## Reality dest 选型与自愈
 
@@ -204,44 +217,33 @@ bash install.sh
 
 ## 分流规则
 
-生成的 Clash 订阅使用 [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)（⭐ ~27.6k），是最受欢迎且维护最活跃的 Clash 规则集之一。
+完整规则适用于 Mihomo 整份 YAML 配置。只导入 VLESS 链接时，客户端使用自己的 DNS 和分流设置。
 
-| 规则集 | 分类 | 行为 |
-|-------|------|------|
-| `reject` | 广告、追踪器、恶意软件 | REJECT |
-| `private` | 私有/局域网 IP、内网域名 | DIRECT |
-| `direct` | 中国大陆域名和 IP | DIRECT |
-| `lancidr` | 局域网 CIDR 段 | DIRECT |
-| `cncidr` | 中国 CIDR 段 | DIRECT |
-| `proxy` | 境外/被墙域名 | Proxy |
-| `apple` | Apple 服务 | DIRECT |
-| `google` | Google 服务 | Proxy |
-| `icloud` | iCloud 服务 | DIRECT |
-| `telegramcidr` | Telegram IP 段 | Proxy |
-| `applications` | 应用层进程规则 | DIRECT |
+| 客户端分组 | 默认行为 | 可调整的内容 |
+| --- | --- | --- |
+| `Proxy` | `Auto` 按顺序选用可用的 Reality、XHTTP 节点 | 每 300 秒检测一次，空闲时暂停。自签名 TLS 只可手选 |
+| AI、Google、YouTube、Telegram、流媒体、电商、GitHub | 跟随 `Proxy` | 每组可单独指定协议或直连 |
+| Apple、Microsoft、游戏下载、Google静态 | 直连 | 根据网络情况切换到代理。Google静态使用上游的 `google` 列表 |
+| 广告拦截 | `REJECT` | 选 `PASS` 即可继续匹配后续分流规则 |
+| 漏网之鱼 | 跟随 `Proxy` | 可将未匹配流量改为直连 |
 
-**核心特点：**
-- 专为 **Clash Meta（mihomo）** 内核设计
-- 兼容 Clash Verge Rev、mihomo Party、OpenClash（mihomo 内核）、Shadowrocket（较新版本）、Stash 等客户端；**Clash for Windows 已归档停更，不支持 Reality/XHTTP/fragment，请勿使用**
-- **每 24 小时自动更新一次**（滚动间隔，自客户端首次拉取时刻起算，非固定时间点触发）
-- 数据来源可靠：v2ray-rules-dat、domain-list-community、中国 IP 列表
-- **白名单模式**：未匹配的流量默认走代理（MATCH=Proxy），确保所有被封锁站点正常访问
-
-> 订阅链接默认通过 HTTP 在 `10707` 端口提供。如需 HTTPS，可在前端部署 Nginx/Caddy 配置有效证书。
->
-> **规则集下载源可配置**：默认使用 jsdelivr CDN。国内网络拉取规则失败时，可编辑 `install.sh` 头部的 `RULES_CDN_PREFIX` 变量，改为 GitHub 直连（`https://raw.githubusercontent.com/Loyalsoldier/clash-rules@release`）或 ghproxy 镜像后重新部署。
+- 局域网、系统联网检测和校时规则最先匹配。为兼容购物链接，`www.googleadservices.com` 和 `click.linksynergy.com` 两个主机会在广告拦截前交给电商组处理。
+- 业务分组覆盖常见域名。例如 Gemini 和 Copilot 优先进入 AI 组，YouTube API 优先进入 YouTube 组。它们共用同一台服务器，切换协议无法解决整台服务器离线的问题。
+- 模板内置上述关键域名和常见私有网段。其余规则来自 [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)，客户端每 24 小时更新 11 个使用中的规则集。首次下载失败时，依赖远程列表的分流可能不完整。网段规则只匹配已知 IP，不会为此额外解析域名。未命中域名列表的国内网站也可能进入「漏网之鱼」。
+- 默认通过 jsDelivr 下载规则。可在安装或更新前设置 `RULES_CDN_PREFIX=https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release`，也可以指定提供相同文件的可信 HTTPS 目录。
 
 ## DNS 优化
 
-### 客户端（Clash Meta / mihomo）
+### 客户端（Mihomo）
 
-- **fake-ip 模式**（198.18.0.1/16）：加速连接建立，避免 DNS 污染导致连错 IP
-- **fake-ip-filter**：Windows NCSI 检测域名（msftconnecttest.com）和 Apple 服务域名始终获取真实 IP，避免 TUN 模式关闭后 Windows 误报“无法访问 Internet”
-- **国内 nameserver**：223.5.5.5 / 119.29.29.29 / 114.114.114.114（纯 UDP，解析快）
-- **fallback**：`1.1.1.1` / `8.8.8.8`（明文 UDP）
-- **fallback-filter**：GeoIP CN + geosite:gfw + 240.0.0.0/4 + 指定域名（google/facebook/youtube），被墙域名强制走 fallback 防污染
-- **respect-rules**：DNS 查询同样遵循分流规则。`1.1.1.1`/`8.8.8.8` 不命中 cncidr/GEOIP,CN → 落到规则链末尾的 `MATCH,Proxy` → DNS 查询经代理隧道发出，明文 UDP 被隧道加密保护，无需 DoH 二次加密（省一次 TLS 握手，且无 `dns.google` 解析依赖）。**隐患：此方案依赖 `MATCH,Proxy` 兜底，切勿将 `1.1.1.1`/`8.8.8.8` 加入 DIRECT/IP-CIDR 规则，否则 DNS 查询将明文直连被 GFW 投毒。若改规则后无法保证，请改回 DoH 更稳妥。**
-- **proxy-server-nameserver**：代理节点域名解析走国内 DNS，避免死循环
+| 解析场景 | 默认上游 |
+| --- | --- |
+| 局域网名称、`.lan`、`.local`、`.home.arpa` | 系统 DNS |
+| `.cn`、国内直连列表、Apple、iCloud、Google 静态资源、系统联网检测及直连出口 | 阿里和腾讯 DoH，经 `DIRECT` |
+| 其余域名的默认查询 | Cloudflare 和 Google DoH，经 `Proxy` |
+| DNS 服务器主机名的引导解析及节点域名解析 | `223.5.5.5` 和 `119.29.29.29`，普通 DNS |
+
+使用 `fake-ip` 时，局域网后缀、Windows、Apple 和 Android 联网检测域名及常用校时域名返回真实地址。DNS 按域名策略匹配，手动切换业务组时，域名解析仍可能使用原策略。客户端默认关闭 IPv6，可用 `CLASH_IPV6=true bash install.sh --update-subscription` 开启。更新时会沿用原模板的规则源和 IPv6 开关，显式传入时以新值为准。服务端出站策略保持不变。
 
 ### 服务端（Xray）
 
@@ -300,7 +302,7 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 > **注意**：
 > - Clash 订阅为 **Clash Meta YAML 格式**，旧版 v2rayN/v2rayNG 无法直接导入，请用 VLESS 通用订阅端点（`-vless` 后缀）
 > - TLS（8443）组节点使用自签名证书，客户端需启用 **skip-cert-verify**（VLESS 链接中已带 `allowInsecure=1`）
-> - XHTTP（8880）组使用 Reality 安全层，无需 skip-cert-verify，但需较新版本 mihomo/Clash Meta 内核（≥ 2024.1）
+> - XHTTP（8880）组需要支持 XHTTP 的 Mihomo 内核。已用 v1.19.33 和 v1.19.35 做本地配置检查。
 > - Reality（443）组无需额外设置
 
 ## 系统优化参数
@@ -352,6 +354,12 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 - **配置预检**：jq 验证 JSON 合法性 + `xray run -test` 语义校验，不合格中止部署并回滚；Reality dest 在 Step 7 额外进行 TLS1.3 + h2 预检并自动替补
 
 ## 版本更新说明
+
+### v4.6.0
+
+- 增加 `--update-subscription`，可单独备份并更新 Clash 订阅。独立版默认阻止覆盖安装。未知参数会终止脚本。
+- 调整 DNS 策略、联网检测、自动切换和业务分组，加入广告开关，删除未引用的规则源和已移除的全局指纹选项。
+- 增加配置解析、更新保护、多节点及可选的 Mihomo 内核测试。
 
 ### v4.5.8
 
@@ -516,7 +524,7 @@ proxy-manager uninstall
 
 ## 本地测试
 
-在 Linux 上以普通用户运行。需要 Bash、Python 3.9+、jq、OpenSSL 和常用命令行工具。安装 Nginx 后还会在本机回环端口测试真实 HTTP 响应。
+在 Linux 上以普通用户运行。需要 Bash、Python 3.9+、PyYAML、jq、OpenSSL 和常用命令行工具。安装 Nginx 后还会在本机回环端口测试真实 HTTP 响应。若 PATH 中有 `mihomo`，还会对 IPv4 和 IPv6 两种配置执行 `mihomo -t`。
 
 ```bash
 bash -n install.sh

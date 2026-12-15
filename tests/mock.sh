@@ -40,7 +40,8 @@ case "${0##*/}" in
                 if [[ "$FAIL" == restart && $2 == nginx ]]; then exit 1; fi
                 touch "$ROOT/$2.active"
                 if [[ $2 == xray ]]; then
-                    printf '0: 00000000:%04X 00000000:0000 0A\n' 443 8443 8880 > "$ROOT/proc/net/tcp"
+                    jq -r '.inbounds[].port' "$ROOT/usr/local/etc/xray/config.json" |
+                        while read -r port; do printf '0: 00000000:%04X 00000000:0000 0A\n' "$port"; done > "$ROOT/proc/net/tcp"
                 fi
                 ;;
         esac

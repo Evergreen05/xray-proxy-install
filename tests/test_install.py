@@ -12,6 +12,8 @@ import tempfile
 import time
 import unittest
 
+import yaml
+
 
 HERE = Path(__file__).resolve().parent
 SOURCE = (HERE.parent / "install.sh").read_text()
@@ -95,6 +97,154 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(urls, self.invoke(self.manager, "sub"))
         self.env_file.unlink()
         self.invoke(self.manager, "sub", status=1)
+
+    def test_clash_routing_and_dns(self):
+        self.install()
+        cfg = yaml.safe_load((self.sub / "clash.yaml").read_text())
+        nodes = [n["name"] for n in cfg["proxies"]]
+        groups = {g["name"]: g for g in cfg["proxy-groups"]}
+        self.assertEqual(len(groups), len(cfg["proxy-groups"]))
+        self.assertEqual(groups["Proxy"]["proxies"][0], "Auto")
+        auto = groups["Auto"]
+        self.assertEqual(auto["type"], "fallback")
+        self.assertEqual(auto["proxies"], groups["Reality"]["proxies"] + groups["XHTTP"]["proxies"])
+        self.assertTrue(set(auto["proxies"]).isdisjoint(groups["TLS"]["proxies"]))
+        self.assertEqual(groups["广告拦截"]["proxies"], ["REJECT", "PASS"])
+        self.assertEqual(groups["漏网之鱼"]["proxies"][0], "Proxy")
+        self.assertNotIn("global-client-fingerprint", cfg)
+        for name in ("AI", "YouTube", "Google", "GitHub", "Telegram", "流媒体", "电商"):
+            self.assertEqual(groups[name]["proxies"][0], "Proxy")
+        for name in ("Apple", "Microsoft", "游戏下载", "Google静态"):
+            self.assertEqual(groups[name]["proxies"][0], "DIRECT")
+        targets = set(nodes) | groups.keys() | {"PASS", "REJECT", "DIRECT"}
+        for group in groups.values():
+            self.assertTrue(set(group["proxies"]) <= targets, group)
+
+        rules = cfg["rules"]
+        self.assertEqual(rules[-1], "MATCH,漏网之鱼")
+        for early, late in [
+            ("DOMAIN,captive.apple.com,DIRECT", "DOMAIN-SUFFIX,apple.com,Apple"),
+            ("DOMAIN,www.googleadservices.com,电商", "RULE-SET,reject,广告拦截"),
+            ("DOMAIN-SUFFIX,gemini.google.com,AI", "DOMAIN-SUFFIX,google.com,Google"),
+            ("DOMAIN,youtubei.googleapis.com,YouTube", "DOMAIN-SUFFIX,googleapis.com,Google"),
+            ("DOMAIN-SUFFIX,github.com,GitHub", "RULE-SET,proxy,Proxy"),
+            ("RULE-SET,telegramcidr,Telegram,no-resolve", "RULE-SET,cncidr,DIRECT,no-resolve"),
+        ]:
+            self.assertLess(rules.index(early), rules.index(late))
+        for rule in rules:
+            self.assertIn(rule.removesuffix(",no-resolve").split(",")[-1], targets)
+            if rule.startswith("IP-CIDR") or re.match(r"RULE-SET,\w+cidr,", rule):
+                self.assertTrue(rule.endswith(",no-resolve"), rule)
+        providers = cfg["rule-providers"]
+        self.assertEqual({r.split(",")[1] for r in rules if r.startswith("RULE-SET,")}, set(providers))
+        self.assertEqual(len(providers), 11)
+        for name, provider in providers.items():
+            expected = "ipcidr" if name.endswith("cidr") else "classical" if name == "applications" else "domain"
+            self.assertEqual(provider["behavior"], expected)
+            self.assertTrue(provider["url"].endswith(f"/{name}.txt"))
+
+        dns = cfg["dns"]
+        self.assertFalse(cfg["ipv6"])
+        self.assertFalse(dns["ipv6"])
+        self.assertTrue(dns["respect-rules"])
+        self.assertTrue(dns["proxy-server-nameserver"])
+        self.assertNotIn("fallback-filter", dns)
+        self.assertNotIn("fallback", dns)
+        for key, route in (("nameserver", "#Proxy"), ("direct-nameserver", "#DIRECT")):
+            self.assertGreaterEqual(len(dns[key]), 2)
+            for url in dns[key]:
+                self.assertTrue(url.startswith("https://") and url.endswith(route))
+        policies = dns["nameserver-policy"]
+        self.assertEqual(policies["rule-set:direct"], dns["direct-nameserver"])
+        for name, servers in policies.items():
+            if name.startswith("rule-set:"):
+                self.assertEqual(providers[name.split(":")[1]]["behavior"], "domain")
+        for domain in dns["fake-ip-filter"]:
+            kind = "DOMAIN-SUFFIX" if domain.startswith("+.") else "DOMAIN"
+            self.assertIn(f"{kind},{domain.removeprefix('+.')},DIRECT", rules)
+            self.assertIn(domain, policies)
+        self.assertEqual(policies["+.home.arpa"], "system")
+
+    def test_subscription_update(self):
+        self.script.write_text(self.script.read_text().replace(
+            '"updates.cdn-apple.com|443|Apple-Update"', '"test.example|444|Test"\n    "example.org|443|Other"'))
+        self.install()
+        path = self.sub / "clash.yaml"
+        original = yaml.safe_load(path.read_text())
+        self.assertEqual(len(original["proxies"]), 6)
+        # v4.5.8 stored IPv6 only in the DNS section. Both installers used the same node block.
+        legacy = "mixed-port: 7890\ndns:\n    ipv6: false\nproxies:\n" + path.read_text().split(
+            "\nproxies:\n")[1].split("\nproxy-groups:")[0] + "\nproxy-groups: []\n"
+        path.write_text(legacy)
+        mode = path.stat().st_mode
+        self.env_file.write_text(re.sub(r'^SCRIPT_VERSION=.*', 'SCRIPT_VERSION="v4.5.8-isolated"',
+                                        self.env_file.read_text(), flags=re.M))
+        protected = [self.env_file, self.manager, self.nginx, self.config, self.root / "actions",
+                     self.sub / "nodes.txt", self.sub / "nodes_base64.txt"]
+        before = {p: p.read_bytes() for p in protected}
+        self.assertIn("独立部署", self.invoke(self.script, "-y", status=1))
+        self.env.update(CLASH_IPV6="true", RULES_CDN_PREFIX="https://rules.example/release/")
+        self.invoke(self.script, "--update-subscription")
+        after = yaml.safe_load(path.read_text())
+        self.assertEqual(after["proxies"], original["proxies"])
+        self.assertEqual(after["proxy-groups"], original["proxy-groups"])
+        self.assertEqual(len(next(g for g in after["proxy-groups"] if g["name"] == "Auto")["proxies"]), 4)
+        self.assertTrue(after["ipv6"] and after["dns"]["ipv6"])
+        self.assertEqual(after["rule-providers"]["proxy"]["url"], "https://rules.example/release/proxy.txt")
+        self.assertEqual(path.stat().st_mode, mode)
+        self.env.pop("CLASH_IPV6")
+        self.env.pop("RULES_CDN_PREFIX")
+        self.assertIn("已是最新", self.invoke(self.script, "--update-subscription"))
+        self.assertEqual(before, {p: p.read_bytes() for p in protected})
+        backup, = self.sub.parent.glob("clash.yaml.backup.*")
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(backup.read_text(), legacy)
+        self.assertEqual(sorted(p.name for p in self.sub.iterdir()), ["clash.yaml", "nodes.txt", "nodes_base64.txt"])
+
+    def test_subscription_errors_leave_files_intact(self):
+        self.invoke(self.script, "--update-subscriptio", status=2)
+        self.invoke(self.script, "--update-subscription", status=1)
+        self.assertFalse((self.root / "actions").exists())
+        self.install()
+        path = self.sub / "clash.yaml"
+        original = path.read_bytes()
+        for key, value in [("CLASH_IPV6", "maybe"), ("RULES_CDN_PREFIX", 'https://example.org/"\nmalformed')]:
+            self.env[key] = value
+            self.invoke(self.script, "--update-subscription", status=1)
+            self.env.pop(key)
+            self.assertEqual(path.read_bytes(), original)
+        # Simulate a failure of the final atomic rename. Keep the original and clean the staging file.
+        move = self.root / "bin/mv"
+        move.unlink()
+        move.symlink_to(self.root / "mock")
+        self.env["CLASH_IPV6"] = "true"
+        self.invoke(self.script, "--update-subscription", status=1)
+        self.assertEqual(original, path.read_bytes())
+        self.assertFalse(list(self.sub.glob(".clash.*")))
+        backup, = self.sub.parent.glob("clash.yaml.backup.*")
+        self.assertEqual(backup.read_bytes(), original)
+        self.env.pop("CLASH_IPV6")
+        path.write_bytes(original.replace(b"port: 8443", b"port: 9443"))
+        edited = path.read_bytes()
+        self.assertIn("节点不一致", self.invoke(self.script, "--update-subscription", status=1))
+        self.assertEqual(path.read_bytes(), edited)
+        path.unlink()
+        path.symlink_to(self.config)
+        self.assertIn("符号链接", self.invoke(self.script, "--update-subscription", status=1))
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(list(self.sub.parent.glob("clash.yaml.backup.*")), [backup])
+
+    @unittest.skipUnless(shutil.which("mihomo"), "Mihomo binary is optional")
+    def test_mihomo_config(self):
+        self.install()
+        for ipv6 in ("false", "true"):
+            self.env["CLASH_IPV6"] = ipv6
+            self.invoke(self.script, "--update-subscription")
+            result = subprocess.run(["mihomo", "-t", "-d", self.root, "-f", self.sub / "clash.yaml"],
+                                    capture_output=True, text=True, timeout=15)
+            logs = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, logs)
+            self.assertNotIn("level=error", logs)
 
     @unittest.skipUnless(shutil.which("nginx"), "nginx binary is optional")
     def test_nginx_on_loopback(self):
