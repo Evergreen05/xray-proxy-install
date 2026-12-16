@@ -4,7 +4,8 @@ set -e -o pipefail
 export LC_ALL=C
 
 # ============================================
-# Xray Proxy Install Script v4.7.0
+# Xray Proxy Install Script v4.7.1
+# v4.7.1: 使用 Loyalsoldier 白名单示例中的 11 个规则集，保留 Proxy / Auto 两组
 # v4.7.0: 精简订阅，保留已有 Swap，统一带宽默认值，支持仅生成本地订阅
 # v4.6.0: 订阅单独更新，按域名分配 DNS，增加自动回退、应用策略和广告开关
 # Protocol: VLESS + Reality + Vision + Fragment（Fragment 在客户端订阅侧生效）
@@ -49,7 +50,7 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 # 单一版本源：改这里即可同步 install.sh 头部注释与 proxy-manager 输出
-SCRIPT_VERSION="v4.7.0"
+SCRIPT_VERSION="v4.7.1"
 
 # 非交互模式支持
 AUTO_YES=0
@@ -400,6 +401,8 @@ ipv6: ${CLASH_IPV6}
 # 延迟测试统一计时 + TCP 并发拨号，降低握手延迟
 unified-delay: true
 tcp-concurrent: true
+# applications 规则集需要按进程名匹配，交由 Mihomo 按需查找。
+find-process-mode: strict
 # 记住手动选择的节点 + fake-ip 缓存，客户端重启不丢
 profile:
   store-selected: true
@@ -429,7 +432,7 @@ dns:
     - 'time.apple.com'
   default-nameserver: [223.5.5.5, 119.29.29.29]
   proxy-server-nameserver: [223.5.5.5, 119.29.29.29]
-  nameserver:
+  nameserver: &proxied
     - 'https://1.1.1.1/dns-query#Proxy'
     - 'https://8.8.8.8/dns-query#Proxy'
   direct-nameserver: &domestic
@@ -451,6 +454,10 @@ dns:
     'time.windows.com': *domestic
     'time.apple.com': *domestic
     '+.cn': *domestic
+    'rule-set:icloud': *domestic
+    'rule-set:apple': *domestic
+    'rule-set:google': *proxied
+    'rule-set:proxy': *proxied
     'rule-set:direct': *domestic
 
 proxies:
@@ -474,8 +481,10 @@ ${GROUP_REALITY}${GROUP_XHTTP}${GROUP_TLS}
 ${GROUP_REALITY}${GROUP_XHTTP}
 rule-providers:
 CLASHEOF
-    for provider in reject proxy direct private cncidr lancidr; do
+    # 只下载白名单模式实际引用的规则。gfw 和 tld-not-cn 用于另一套模式。
+    for provider in applications private reject icloud apple google proxy direct lancidr cncidr telegramcidr; do
         case "$provider" in
+            applications) behavior=classical ;;
             *cidr) behavior=ipcidr ;;
             *) behavior=domain ;;
         esac
@@ -514,14 +523,21 @@ rules:
   - IP-CIDR6,::1/128,DIRECT,no-resolve
   - IP-CIDR6,fc00::/7,DIRECT,no-resolve
   - IP-CIDR6,fe80::/10,DIRECT,no-resolve
-  - RULE-SET,lancidr,DIRECT,no-resolve
+
+  # 按 Loyalsoldier/clash-rules 白名单示例的顺序匹配。PROXY 对应本地 Proxy。
+  - RULE-SET,applications,DIRECT
   - RULE-SET,private,DIRECT
   - RULE-SET,reject,REJECT
-  - DOMAIN-SUFFIX,cn,DIRECT
+  - RULE-SET,icloud,DIRECT
+  - RULE-SET,apple,DIRECT
+  - RULE-SET,google,Proxy
   - RULE-SET,proxy,Proxy
   - RULE-SET,direct,DIRECT
-  # 已知 IP 才检查网段，避免对剩余每个域名额外发起一次 DNS 查询。
+  - DOMAIN-SUFFIX,cn,DIRECT
+  # 仅检查已有 IP，不为网段匹配额外发起 DNS 查询。
+  - RULE-SET,lancidr,DIRECT,no-resolve
   - RULE-SET,cncidr,DIRECT,no-resolve
+  - RULE-SET,telegramcidr,Proxy,no-resolve
   - MATCH,Proxy
 RULES
 }

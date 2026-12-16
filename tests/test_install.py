@@ -230,16 +230,22 @@ class InstallerTest(unittest.TestCase):
         self.assertCountEqual(groups["Proxy"]["proxies"][1:], nodes)
         self.assertEqual(auto["proxies"], [n for n in nodes if not n.startswith("TLS-")])
         for key in ("global-client-fingerprint", "mixed-port", "external-controller",
-                    "allow-lan", "find-process-mode"):
+                    "allow-lan"):
             self.assertNotIn(key, cfg)
+        self.assertEqual(cfg["find-process-mode"], "strict")
         targets = set(nodes) | groups.keys() | {"REJECT", "DIRECT"}
         for group in groups.values():
             self.assertTrue(set(group["proxies"]) <= targets, group)
 
         rules = cfg["rules"]
         self.assertEqual(rules[-1], "MATCH,Proxy")
-        self.assertIn("RULE-SET,reject,REJECT", rules)
-        self.assertIn("RULE-SET,direct,DIRECT", rules)
+        expected_rules = [
+            "applications,DIRECT", "private,DIRECT", "reject,REJECT", "icloud,DIRECT",
+            "apple,DIRECT", "google,Proxy", "proxy,Proxy", "direct,DIRECT",
+            "lancidr,DIRECT,no-resolve", "cncidr,DIRECT,no-resolve", "telegramcidr,Proxy,no-resolve",
+        ]
+        self.assertEqual([r for r in rules if r.startswith("RULE-SET,")],
+                         [f"RULE-SET,{r}" for r in expected_rules])
         self.assertFalse(any("googleadservices" in rule or "linksynergy" in rule for rule in rules))
         self.assertTrue(all(rule.isascii() for rule in rules))
         for rule in rules:
@@ -248,11 +254,16 @@ class InstallerTest(unittest.TestCase):
                 self.assertTrue(rule.endswith(",no-resolve"), rule)
         providers = cfg["rule-providers"]
         self.assertEqual({r.split(",")[1] for r in rules if r.startswith("RULE-SET,")}, set(providers))
-        self.assertEqual(set(providers), {"reject", "private", "direct", "proxy", "lancidr", "cncidr"})
+        self.assertEqual(len(providers), 11)
+        prefix = "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release"
         for name, provider in providers.items():
             expected = "ipcidr" if name.endswith("cidr") else "domain"
+            if name == "applications":
+                expected = "classical"
             self.assertEqual(provider["behavior"], expected)
-            self.assertTrue(provider["url"].endswith(f"/{name}.txt"))
+            self.assertEqual(provider["url"], f"{prefix}/{name}.txt")
+            self.assertEqual(provider["interval"], 86400)
+            self.assertEqual(provider["path"], f"./ruleset/{name}.yaml")
 
         dns = cfg["dns"]
         self.assertFalse(cfg["ipv6"])
@@ -266,7 +277,10 @@ class InstallerTest(unittest.TestCase):
             for url in dns[key]:
                 self.assertTrue(url.startswith("https://") and url.endswith(route))
         policies = dns["nameserver-policy"]
-        self.assertEqual(policies["rule-set:direct"], dns["direct-nameserver"])
+        for name in ("icloud", "apple", "direct"):
+            self.assertEqual(policies[f"rule-set:{name}"], dns["direct-nameserver"])
+        for name in ("google", "proxy"):
+            self.assertEqual(policies[f"rule-set:{name}"], dns["nameserver"])
         for name, servers in policies.items():
             if name.startswith("rule-set:"):
                 self.assertEqual(providers[name.split(":")[1]]["behavior"], "domain")
@@ -303,7 +317,8 @@ class InstallerTest(unittest.TestCase):
         self.assertCountEqual(next(g for g in after["proxy-groups"] if g["name"] == "Proxy")["proxies"],
                               ["Auto"] + [n["name"] for n in original["proxies"]])
         self.assertTrue(after["ipv6"] and after["dns"]["ipv6"])
-        self.assertEqual(after["rule-providers"]["proxy"]["url"], "https://rules.example/release/proxy.txt")
+        for name, provider in after["rule-providers"].items():
+            self.assertEqual(provider["url"], f"https://rules.example/release/{name}.txt")
         self.assertEqual(path.stat().st_mode, mode)
         self.env.pop("CLASH_IPV6")
         self.env.pop("RULES_CDN_PREFIX")

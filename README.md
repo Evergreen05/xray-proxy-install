@@ -4,12 +4,12 @@
 
 **中文** · [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v4.7.0-blue)
+![Version](https://img.shields.io/badge/version-v4.7.1-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-Xray 一键安装脚本 v4.7.0，提供精简的 Clash Verge Rev / Mihomo 配置、VLESS 通用订阅和 Linux 网络参数配置。
+Xray 一键安装脚本 v4.7.1，提供精简的 Clash Verge Rev / Mihomo 配置、VLESS 通用订阅和 Linux 网络参数配置。
 
 </div>
 
@@ -46,7 +46,7 @@ Xray 一键安装脚本 v4.7.0，提供精简的 Clash Verge Rev / Mihomo 配置
 
 ### 已安装用户只更新订阅
 
-适用于 v4.5.8 标准版、独立版及 v4.6.0 的原始节点格式。**旧脚本会忽略未知参数**，请先检查新版帮助。此命令只更新订阅，不会调整 Swap、带宽或服务端路由。
+适用于 v4.5.8 标准版、独立版、v4.6.0 和 v4.7.0 的原始节点格式。**旧脚本会忽略未知参数**，请先检查新版帮助。此命令只更新订阅，不会调整 Swap、带宽或服务端路由。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh -o install.sh &&
@@ -236,9 +236,18 @@ bash install.sh
 | `Proxy` | 默认选择 `Auto`，可以手选任一节点，包括自签证书 TLS |
 | `Auto` | 使用期间每 300 秒检查一次，优先选择可用的 Reality 节点，其次是 XHTTP |
 
-使用规则模式。局域网、联网检测和校时优先直连。广告列表命中时拒绝，国内域名和已知国内 IP 直连，其他流量走 `Proxy`。各类网站共用这套规则。两个传输方式使用同一台服务器，无法应对整机离线。
+选择规则模式。两个分组共用同一台服务器，无法应对整机离线。订阅每 24 小时更新 [Loyalsoldier/clash-rules 白名单示例](https://github.com/Loyalsoldier/clash-rules#白名单模式-rules-配置方式推荐)实际引用的 11 个规则集，不增加业务分组。
 
-- 每天更新 6 个 [Loyalsoldier 规则集](https://github.com/Loyalsoldier/clash-rules)。首次下载失败时，列表分流可能不完整。
+| 规则集 | 动作 |
+| --- | --- |
+| `applications`、`private` | 列表内的应用进程和私有域名直连 |
+| `reject` | 拒绝广告域名 |
+| `icloud`、`apple` | 直连 |
+| `google`、`proxy` | 使用 `Proxy` |
+| `direct`、`lancidr`、`cncidr` | 直连 |
+| `telegramcidr`、其余未匹配流量 | 使用 `Proxy` |
+
+- 保留局域网、联网检测、校时和 `.cn` 直连。网段仅匹配已知 IP，不额外依赖 GeoIP 数据库。进程分流需要客户端能够识别进程，首次下载规则失败时列表分流可能不完整。
 - Clash Verge Rev 管理本地端口和控制器。模板不再指定监听端口，独立运行 Mihomo 时需自行配置本地入口。
 - 默认通过 jsDelivr 下载规则。可在安装或更新前设置 `RULES_CDN_PREFIX=https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release`，也可以指定提供相同文件的可信 HTTPS 目录。
 
@@ -249,8 +258,8 @@ bash install.sh
 | 解析场景 | 默认上游 |
 | --- | --- |
 | 局域网名称、`.lan`、`.local`、`.home.arpa` | 系统 DNS |
-| `.cn`、国内直连列表、联网检测及直连出口 | 阿里和腾讯 DoH，经 `DIRECT` |
-| 其余域名的默认查询 | Cloudflare 和 Google DoH，经 `Proxy` |
+| `.cn`、国内直连列表、iCloud、Apple、联网检测及直连出口 | 阿里和腾讯 DoH，经 `DIRECT` |
+| `google`、`proxy` 及其他默认查询 | Cloudflare 和 Google DoH，经 `Proxy` |
 | DNS 服务器主机名的引导解析及节点域名解析 | `223.5.5.5` 和 `119.29.29.29`，普通 DNS |
 
 局域网后缀、联网检测和常用校时域名返回真实地址。模板默认关闭 IPv6。可用 `CLASH_IPV6=true bash install.sh --update-subscription` 开启。更新会沿用原模板的规则源和 IPv6 开关，显式传入时以新值为准。Clash Verge Rev 的 DNS 覆写可能改变最终配置。
@@ -364,6 +373,10 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 - **配置预检**：jq 验证 JSON 合法性 + `xray run -test` 语义校验，不合格中止部署并回滚；Reality dest 在 Step 7 额外进行 TLS1.3 + h2 预检并自动替补
 
 ## 版本更新说明
+
+### v4.7.1
+
+- 恢复 Loyalsoldier 白名单中的 11 个规则集，并同步调整 DNS 策略。分组仍然只有 `Proxy`、`Auto`。
 
 ### v4.7.0
 
