@@ -4,12 +4,12 @@
 
 **中文** · [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v4.7.3-blue)
+![Version](https://img.shields.io/badge/version-v4.7.4-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-Xray 一键安装脚本 v4.7.3，提供精简的 Clash Verge Rev / Mihomo 配置、VLESS 通用订阅和 Linux 网络参数配置。
+Xray 一键安装脚本 v4.7.4，提供精简的 Clash Verge Rev / Mihomo 配置、VLESS 通用订阅和 Linux 网络参数配置。
 
 </div>
 
@@ -46,7 +46,7 @@ Xray 一键安装脚本 v4.7.3，提供精简的 Clash Verge Rev / Mihomo 配置
 
 ### 已安装用户只更新订阅
 
-适用于 v4.5.8 标准版、独立版、v4.6.0、v4.7.0 和 v4.7.1 的原始节点格式。**旧脚本会忽略未知参数**，请先检查新版帮助。此命令只更新订阅，不会调整 Swap、带宽或服务端路由。
+适用于 v4.5.8 标准版、独立版、v4.6.0 和 v4.7.x 的原始节点格式。**旧脚本会忽略未知参数**，请先检查新版帮助。此命令只更新订阅，不会调整 Swap、带宽或服务端路由。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh -o install.sh &&
@@ -114,7 +114,7 @@ bash install.sh
 - **三种节点** 可选 Reality + Vision、TLS 或 XHTTP + Reality。它们都连接同一台服务器。
 - **单域名单端口 Reality**：默认伪装目标为 `updates.cdn-apple.com:443`，一机仅暴露一个真实存在的苹果系统更新 CDN 证书，避免多端口/多公司站点被主动探测识别
 - **dest 部署时自动预检**：Step 7 用 `openssl s_client -tls1_3 -alpn h2` 实测目标，不满足则剔除；全部失败时从备用池自动替补；仍失败则告警继续部署不阻断
-- **客户端 DNS** 恢复 v4.5.8 的 fake-IP、普通 DNS 和备用解析配置。
+- **客户端 DNS** 局域网名称使用系统 DNS，公网保留原有 fake-IP、主解析和备用解析策略。
 - **自动 BBR 优化**：根据用户输入的带宽（Mbps）智能计算 TCP 缓冲区和连接队列参数（100ms RTT 公式）
 - **Swap** 保留已有配置。缺少 Swap 时，交互安装会先询问，无人值守安装自动按内存的一半创建。
 - **Clash 订阅** 支持本地文件和 Nginx HTTP 下载两种方式。
@@ -236,7 +236,7 @@ bash install.sh
 | `Proxy` | 默认选择 `Auto`，可以手选任一节点，包括自签证书 TLS |
 | `Auto` | 使用期间每 300 秒检查一次，优先选择可用的 Reality 节点，其次是 XHTTP |
 
-使用规则模式。订阅恢复 v4.5.8 的 [Loyalsoldier 白名单](https://github.com/Loyalsoldier/clash-rules)配置。与原版一致，声明 13 个规则集，其中 11 个参与匹配，`gfw` 和 `tld-not-cn` 未用于路由。规则集的更新间隔为 24 小时。
+使用规则模式。订阅每 24 小时更新一次 [Loyalsoldier 白名单](https://github.com/Loyalsoldier/clash-rules)实际使用的 11 个规则集。常用局域网名称和地址、系统联网检测及校时服务优先直连，匹配这些内置规则无需等待远程列表下载。
 
 | 规则集 | 动作 |
 | --- | --- |
@@ -249,7 +249,7 @@ bash install.sh
 | `GEOIP,LAN`、`GEOIP,CN` | 直连 |
 | `MATCH` | 其余流量走 `Proxy` |
 
-- 网段规则允许解析域名后匹配 IP。保留原版两个管理面板域名的直连规则，取消新版针对 `.cn`、联网检测和校时域名的优先直连规则。
+- 只有前置的本地网段规则使用 `no-resolve`。后续网段和 GeoIP 规则仍可解析域名后匹配 IP。保留两个管理面板域名的直连规则。
 - Clash Verge Rev 管理本地端口和控制器。模板不再指定监听端口，独立运行 Mihomo 时需自行配置本地入口。
 - 默认通过 jsDelivr 下载规则。可在安装或更新前设置 `RULES_CDN_PREFIX=https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release`，也可以指定提供相同文件的可信 HTTPS 目录。
 
@@ -258,7 +258,7 @@ bash install.sh
 ### 客户端（Mihomo）
 
 - 主解析、引导解析和节点解析使用 `223.5.5.5`、`119.29.29.29`、`114.114.114.114`。备用解析使用 `1.1.1.1` 和 `8.8.8.8`，并按原版 `fallback-filter` 筛选。客户端使用普通 DNS，查询连接遵循分流规则，直连查询没有 DoH 加密。
-- 保留 fake-IP。原版局域网、Windows 联网检测、Apple 和 iCloud 域名例外会返回真实地址。
+- `localhost`、`.lan`、`.local`、`.home.arpa` 和 `private` 规则集中的名称交给系统 DNS 解析。前四类名称、Windows、Android 和 Apple 的常用联网检测及校时域名、`pool.ntp.org` 及其子域名、Apple 和 iCloud 域名使用真实地址。
 - 新安装默认使用 `CLASH_IPV6=auto`，与 v4.5.7 一致。订阅保留 `dns.ipv6: false`，省略顶层 `ipv6`，由客户端决定能否连接 IPv6 地址。设为 `true` 或 `false` 可同时开启或关闭两个开关。
 - 仅更新订阅会沿用现有开关和规则源。如果旧订阅写有顶层 `ipv6: false`，可用 v4.7.3 或更高版本执行 `CLASH_IPV6=auto bash install.sh --update-subscription`，再在客户端刷新订阅。
 - 需要可用的 GeoIP 和 GeoSite 数据。Mihomo v1.19.33 和 v1.19.35 仍支持原版 `fallback-filter.geosite`，但会显示弃用警告。若 DNS 表现与订阅不一致，请检查 Clash Verge Rev 当前配置中的 DNS 覆写。
@@ -372,6 +372,11 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 - **配置预检**：jq 验证 JSON 合法性 + `xray run -test` 语义校验，不合格中止部署并回滚；Reality dest 在 Step 7 额外进行 TLS1.3 + h2 预检并自动替补
 
 ## 版本更新说明
+
+### v4.7.4
+
+- 恢复局域网、联网检测和校时直连，补充 fake-IP 例外和局域网 DNS 策略。保留 v4.7.3 的 IPv6 设置、公网 DNS 上游和 GeoIP 兜底。
+- 取消下载未引用的 `gfw` 和 `tld-not-cn` 规则集。DNS 仍使用本地 GeoSite 数据库中的 `gfw` 分类。
 
 ### v4.7.3
 

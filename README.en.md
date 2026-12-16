@@ -4,12 +4,12 @@
 
 [中文](README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v4.7.3-blue)
+![Version](https://img.shields.io/badge/version-v4.7.4-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-Xray installer v4.7.3 with a compact Clash Verge Rev / Mihomo profile, a VLESS subscription and Linux network tuning.
+Xray installer v4.7.4 with a compact Clash Verge Rev / Mihomo profile, a VLESS subscription and Linux network tuning.
 
 </div>
 
@@ -44,7 +44,7 @@ Xray installer v4.7.3 with a compact Clash Verge Rev / Mihomo profile, a VLESS s
 
 ### Update only the subscription
 
-This works with the original node format from v4.5.8 (standard or isolated), v4.6.0, v4.7.0 and v4.7.1. **Older scripts ignore unknown arguments.** Check the downloaded script for support first. This command leaves Swap, bandwidth settings and server routing unchanged.
+This works with the original node format from v4.5.8 (standard or isolated), v4.6.0 and v4.7.x. **Older scripts ignore unknown arguments.** Check the downloaded script for support first. This command leaves Swap, bandwidth settings and server routing unchanged.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh -o install.sh &&
@@ -112,7 +112,7 @@ bash install.sh
 - **Three node types** connect to the same server using Reality + Vision, TLS or XHTTP + Reality.
 - **Single-domain, single-port Reality**: Default fronting target is `updates.cdn-apple.com:443`. The server only exposes one real Apple software-update CDN certificate on 443, avoiding the strong active-probing signature of multi-port/multi-site setups
 - **Dest preflight at deploy time**: Step 7 uses `openssl s_client -tls1_3 -alpn h2` to verify the target. Failing domains are dropped; if all fail, the script auto-falls back through the backup pool. If the pool also fails, it warns and continues without blocking deployment
-- **Client DNS** restores the v4.5.8 fake-IP, standard DNS and fallback settings.
+- **Client DNS** uses system DNS for local names and retains the existing fake-IP, primary and fallback settings for public names.
 - **Auto BBR optimization**: Intelligently calculates TCP buffer and connection queue parameters based on user-input bandwidth (Mbps) using a 100ms RTT formula
 - **Swap** preserves existing configurations. If absent, interactive setup prompts first and unattended setup allocates half of RAM.
 - **Clash subscriptions** support local files and HTTP downloads via Nginx.
@@ -234,7 +234,7 @@ Import the full YAML profile in Mihomo to use the routing and DNS policies. Clie
 | `Proxy` | Defaults to `Auto`. You can select any node manually, including self-signed TLS |
 | `Auto` | Checks every 300 seconds while in use, trying Reality nodes first and XHTTP second |
 
-Use rule mode. As in v4.5.8, the [Loyalsoldier whitelist](https://github.com/Loyalsoldier/clash-rules) declares 13 providers with a 24-hour refresh interval. Eleven participate in routing. The `gfw` and `tld-not-cn` providers are unused.
+Use rule mode. The profile refreshes the 11 providers used by the [Loyalsoldier whitelist](https://github.com/Loyalsoldier/clash-rules) every 24 hours. Built-in rules send common local names, local addresses, connectivity checks and time services directly, even before providers finish downloading.
 
 | Rule sets | Policy |
 | --- | --- |
@@ -247,7 +247,7 @@ Use rule mode. As in v4.5.8, the [Loyalsoldier whitelist](https://github.com/Loy
 | `GEOIP,LAN`, `GEOIP,CN` | Direct |
 | `MATCH` | Send remaining traffic to `Proxy` |
 
-- CIDR rules can resolve domains to check their IPs. The original two dashboard domains go direct. The extra rules prioritizing `.cn`, connectivity checks and time services have been removed.
+- Only the initial local network rules use `no-resolve`. Later CIDR and GeoIP rules can still resolve names to check their IPs. Both dashboard domains go direct.
 - Clash Verge Rev manages local ports and the controller. If you run standalone Mihomo, configure your own listener.
 - The default source is jsDelivr. Set `RULES_CDN_PREFIX=https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release` or specify a trusted HTTPS directory containing the same files when installing or updating.
 
@@ -256,7 +256,7 @@ Use rule mode. As in v4.5.8, the [Loyalsoldier whitelist](https://github.com/Loy
 ### Client (Mihomo)
 
 - Primary, bootstrap and proxy host lookups use `223.5.5.5`, `119.29.29.29` and `114.114.114.114`. The original `fallback-filter` selects fallback answers from `1.1.1.1` and `8.8.8.8`. Standard DNS follows routing rules. Direct queries do not use DoH encryption.
-- The fake-IP exceptions restore real addresses for the original LAN suffixes, Windows connectivity checks, Apple and iCloud.
+- System DNS handles `localhost`, `.lan`, `.local`, `.home.arpa` and names in the `private` provider. The first four suffixes, common Windows, Android and Apple connectivity and time services, `pool.ntp.org` and its subdomains, Apple and iCloud use real addresses.
 - New installations default to `CLASH_IPV6=auto`, matching v4.5.7. The profile keeps `dns.ipv6: false` and leaves the top-level `ipv6` setting to the client. Set `true` or `false` to control both settings together.
 - Subscription updates preserve the previous settings and rule source. To remove a previous top-level `ipv6: false`, run `CLASH_IPV6=auto bash install.sh --update-subscription` with v4.7.3 or later and refresh your subscription in the client.
 - GeoIP and GeoSite data are required. Mihomo v1.19.33 and v1.19.35 accept the original `fallback-filter.geosite` setting with a deprecation warning. Check DNS overrides in Clash Verge Rev if the effective configuration differs from the subscription.
@@ -370,6 +370,11 @@ Auto-installed packages:
 - **Config pre-check**: jq JSON validation + `xray run -test` semantic check; aborts and rolls back on failure; Reality dest is additionally preflighted for TLS1.3 + h2 in Step 7 with automatic fallback
 
 ## Version History
+
+### v4.7.4
+
+- Restore direct routing for local networks, connectivity checks and time services. Extend fake-IP exceptions and use system DNS for local names. Retain the IPv6 settings, public DNS servers and GeoIP fallback from v4.7.3.
+- Stop downloading the unused `gfw` and `tld-not-cn` providers. DNS still reads the `gfw` category from the local GeoSite database.
 
 ### v4.7.3
 
