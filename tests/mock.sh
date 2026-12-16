@@ -2,7 +2,22 @@
 # Offline stand-ins for services, packages, downloads and the Xray binary.
 set -eu
 case "${0##*/}" in
+    df)
+        printf 'Filesystem 1M-blocks Used Available Use%% Mounted on\nroot 20000 100 %s 1%% /\n' "${FREE_MB:-19900}"
+        ;;
+    fallocate|dd|mkswap|swapon|swapoff)
+        cmd=${0##*/}
+        echo "$cmd $*" >> "$ROOT/swap-actions"
+        [[ "$FAIL" != "$cmd" ]] || exit 1
+        case "$cmd" in
+            fallocate) printf '%s\n' "$2" > "$3" ;;
+            dd) printf '%s\n' "$4" > "$ROOT/swapfile" ;;
+            swapon) echo "$1 file 1024 0 -2" >> "$ROOT/proc/swaps" ;;
+            swapoff) echo "Filename Type Size Used Priority" > "$ROOT/proc/swaps" ;;
+        esac
+        ;;
     apt-get)
+        echo "$*" >> "$ROOT/packages"
         if [[ $1 == install && $FAIL == packages ]]; then exit 1; fi
         ;;
     sysctl)

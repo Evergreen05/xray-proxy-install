@@ -4,12 +4,12 @@
 
 **中文** · [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v4.6.0-blue)
+![Version](https://img.shields.io/badge/version-v4.7.0-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本（v4.6.0），支持自动 BBR 优化、自动 Swap 配置、Clash 订阅生成、多发行版兼容。Fragment 分片仅在客户端订阅侧生效，服务端不再保留无效 fragment 配置。
+Xray 一键安装脚本 v4.7.0，提供精简的 Clash Verge Rev / Mihomo 配置、VLESS 通用订阅和 Linux 网络参数配置。
 
 </div>
 
@@ -41,12 +41,12 @@ VLESS + Reality + Vision + Fragment 跨境电商网络代理一键部署脚本�
 - 拥有 **root** 权限的 Linux 服务器
 - 支持的操作系统：Ubuntu 16.04+、Debian 9+、CentOS 7+、RHEL 7+、Rocky/Alma/Anolis 8+、Fedora 29+、openSUSE、Arch、Alpine（需预装 bash）
 - 内核建议 4.9+（启用 BBR 拥塞控制）
-- 云服务器安全组放行端口：**443**、**8443**、**8880**、**10707**
+- 放行 **443**、**8443**、**8880**。HTTP 订阅还需要 **10707** 或自定义订阅端口。
 - 系统需预装 `curl`，脚本在安装依赖之前就会用它获取公网 IPv4 地址
 
 ### 已安装用户只更新订阅
 
-已有 v4.5.8 标准版或独立版时，请先下载并检查新版脚本。**旧脚本会忽略未知参数**，务必确认帮助中列出了 `--update-subscription` 再执行。
+适用于 v4.5.8 标准版、独立版及 v4.6.0 的原始节点格式。**旧脚本会忽略未知参数**，请先检查新版帮助。此命令只更新订阅，不会调整 Swap、带宽或服务端路由。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh -o install.sh &&
@@ -73,11 +73,23 @@ wget -qO- https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/
 
 ### 方式二：无人值守安装（-y 参数）
 
-跳过所有交互提示，自动选择默认选项（**不自动更新系统包**，**不配置 Swap**，网络参数使用 200Mbps 默认值）。`-y` 模式适合重复部署或 CI 场景，避免无人值守时执行全量系统升级导致意外中断。如需自定义 Swap 大小或网络参数，请使用交互模式：
+无人值守安装会跳过系统包升级，按 **500 Mbps** 配置网络参数。如果没有配置 Swap，脚本会按 Linux 报告的物理内存（`MemTotal`）的一半创建 `/swapfile`，向下取整到 MiB。例如 2 GiB 内存对应 1 GiB Swap。
+
+以下情况将保留现状：已有启用的 Swap、`/etc/fstab` 中的 Swap 条目、常见 Swap 文件、检测到的 systemd Swap 单元或 zram 配置。根分区空间不足以额外保留 256 MiB，或缺少工具、无法判断现状时也会跳过。自定义位置的未挂载文件如果没有登记，脚本无法自动识别。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh) -y
 ```
+
+### 仅生成本地订阅文件
+
+使用新版脚本安装时可选 `--local-only`。此模式仍安装 Xray，仅在本机生成订阅文件（权限 `0600`），不安装或管理 Nginx，也不开放订阅端口。用 `proxy-manager sub` 查看路径，再通过 SFTP/SCP 取回 `clash.yaml`，导入 Clash Verge Rev。文件有更新时需要重新导入。
+
+```bash
+bash install.sh -y --local-only
+```
+
+重装会保留本地模式。检测到已有 HTTP 订阅站点时，脚本会阻止直接切换，避免新文件继续对外可见。使用默认 HTTP 模式时，若订阅端口冲突，可在安装时传入 `SUB_PORT=12080 bash install.sh -y`。
 
 ### 方式三：手动下载运行
 
@@ -99,15 +111,15 @@ bash install.sh
 
 ## 功能特性
 
-- **多协议节点**：Reality+Vision（主力/防探测）、VLESS+TLS（备用）、XHTTP+Reality（CDN兼容）；Fragment 分片在客户端订阅配置中生效
+- **三种节点** 可选 Reality + Vision、TLS 或 XHTTP + Reality。它们都连接同一台服务器。
 - **单域名单端口 Reality**：默认伪装目标为 `updates.cdn-apple.com:443`，一机仅暴露一个真实存在的苹果系统更新 CDN 证书，避免多端口/多公司站点被主动探测识别
 - **dest 部署时自动预检**：Step 7 用 `openssl s_client -tls1_3 -alpn h2` 实测目标，不满足则剔除；全部失败时从备用池自动替补；仍失败则告警继续部署不阻断
 - **客户端 DNS** 使用 fake-ip。局域网交给系统解析，国内与其他域名分别使用直连和代理 DoH。
 - **自动 BBR 优化**：根据用户输入的带宽（Mbps）智能计算 TCP 缓冲区和连接队列参数（100ms RTT 公式）
-- **Swap 配置**：交互模式下询问是否配置及大小（MB），推荐值为物理内存 2 倍；无人值守模式跳过（容器环境创建失败不中断部署）
-- **Clash 订阅**：自动生成 Clash Meta 格式订阅文件，通过 Nginx 提供 HTTP 下载端点
+- **Swap** 保留已有配置。缺少 Swap 时，交互安装会先询问，无人值守安装自动按内存的一半创建。
+- **Clash 订阅** 支持本地文件和 Nginx HTTP 下载两种方式。
 - **VLESS 通用订阅**：同时生成 `vless://` 链接的 base64 订阅（`nodes.txt` / `<sub-path>-vless` 端点），兼容 v2rayN/v2rayNG/Shadowrocket 旧版等不支持 Clash Meta YAML 的客户端
-- **分流规则** 支持按服务选路、自动回退和广告开关，客户端每天更新 [Loyalsoldier 规则](https://github.com/Loyalsoldier/clash-rules)。
+- **基础分流** 保留局域网、国内直连、广告拦截和代理兜底。
 - **自动证书**：ECC P-256 自签名证书（SAN 覆盖全部伪装域名），安全权限设置
 - **版本固定**：Xray-core 固定版本安装（v26.3.27），失败自动回退最新版
 - **配置预检**：部署时 jq 验证 JSON + `xray run -test` 语义校验，不合格不启动
@@ -155,7 +167,7 @@ bash install.sh
 |-----|------|
 | 预检 | 系统检测与权限检查（必须 root） |
 | 1 | 获取服务器公网 IP + NTP 时钟同步检测 |
-| 2 | 内存检查与 Swap 配置（交互模式询问是否配置及大小，-y 跳过） |
+| 2 | 检查并保留已有 Swap。无 Swap 时交互询问或无人值守创建 |
 | 3 | 记录原有服务状态并检查端口冲突。已有 Xray 使用的端口在第 6 步复查 |
 | 4 | 系统更新与依赖安装 |
 | 5 | 网络内核优化（BBR/TCP/文件描述符，交互模式询问带宽智能计算参数，-y 用默认值） |
@@ -164,7 +176,7 @@ bash install.sh
 | 8 | 生成 Xray 配置文件（3 个入站：Reality + TLS + XHTTP）+ 配置预检 |
 | 9 | 生成自签名 ECC 证书（SAN 覆盖伪装域名）并设置安全权限 |
 | 10 | 生成 Clash 订阅配置文件（3 节点 + DNS + 分流规则）+ VLESS 通用订阅（`nodes.txt` / base64） |
-| 11 | 配置 Nginx 订阅端点（Clash + VLESS 两个端点） |
+| 11 | HTTP 模式配置 Nginx，本地模式跳过 |
 | 12 | 配置 systemd 服务限制并启动服务（含证书权限自动修复） |
 | 13 | 创建 `proxy-manager` 管理脚本 |
 | 14 | 检查服务、端口及两份订阅内容，通过后设置开机启动并放行防火墙 |
@@ -185,13 +197,13 @@ bash install.sh
 |---------|------|------|------|------|------|
 | Reality | 443 | VLESS | TCP + Vision | Reality | 主力推荐，防探测；订阅配置含 Fragment 分片 |
 | TLS | 8443 | VLESS | TCP + Vision | TLS（自签） | 备用节点，SNI 为 Apple-Update 域名 |
-| XHTTP | 8880 | VLESS | XHTTP | Reality | CDN 兼容，Reality 安全层，SNI 为 Apple-Update 域名 |
+| XHTTP | 8880 | VLESS | XHTTP | Reality | 直连备用，不支持普通反向代理 CDN |
 
 - **Fragment**：TLS Client Hello 分片（100-200字节，间隔10-50ms），增强抗检测能力；由 Clash Meta 客户端在订阅侧生效，服务端 Xray 不再配置 fragment
 - **Reality**：单域名单端口，探测者只能看到 443 上苹果系统更新 CDN 的真实证书；默认 dest 支持 TLS1.3 + h2，证书链干净（Apple 企业 CA）
 - **Vision**：XTLS Vision 流控，提供高性能代理
 - **XHTTP**：基于 HTTP/2 的 XHTTP 传输 + Reality 安全层（无需自签证书），支持 CDN 中转
-- **订阅分组** 主组 `Proxy` 默认选择 `Auto`，先使用 Reality，故障时尝试 XHTTP。三个手动组仍可单独选择。
+- **节点选择** 在 `Proxy` 中选择 `Auto` 或直接点选节点。
 
 ## Reality dest 选型与自愈
 
@@ -219,17 +231,15 @@ bash install.sh
 
 完整规则适用于 Mihomo 整份 YAML 配置。只导入 VLESS 链接时，客户端使用自己的 DNS 和分流设置。
 
-| 客户端分组 | 默认行为 | 可调整的内容 |
-| --- | --- | --- |
-| `Proxy` | `Auto` 按顺序选用可用的 Reality、XHTTP 节点 | 每 300 秒检测一次，空闲时暂停。自签名 TLS 只可手选 |
-| AI、Google、YouTube、Telegram、流媒体、电商、GitHub | 跟随 `Proxy` | 每组可单独指定协议或直连 |
-| Apple、Microsoft、游戏下载、Google静态 | 直连 | 根据网络情况切换到代理。Google静态使用上游的 `google` 列表 |
-| 广告拦截 | `REJECT` | 选 `PASS` 即可继续匹配后续分流规则 |
-| 漏网之鱼 | 跟随 `Proxy` | 可将未匹配流量改为直连 |
+| 分组 | 用途 |
+| --- | --- |
+| `Proxy` | 默认选择 `Auto`，可以手选任一节点，包括自签证书 TLS |
+| `Auto` | 使用期间每 300 秒检查一次，优先选择可用的 Reality 节点，其次是 XHTTP |
 
-- 局域网、系统联网检测和校时规则最先匹配。为兼容购物链接，`www.googleadservices.com` 和 `click.linksynergy.com` 两个主机会在广告拦截前交给电商组处理。
-- 业务分组覆盖常见域名。例如 Gemini 和 Copilot 优先进入 AI 组，YouTube API 优先进入 YouTube 组。它们共用同一台服务器，切换协议无法解决整台服务器离线的问题。
-- 模板内置上述关键域名和常见私有网段。其余规则来自 [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)，客户端每 24 小时更新 11 个使用中的规则集。首次下载失败时，依赖远程列表的分流可能不完整。网段规则只匹配已知 IP，不会为此额外解析域名。未命中域名列表的国内网站也可能进入「漏网之鱼」。
+使用规则模式。局域网、联网检测和校时优先直连。广告列表命中时拒绝，国内域名和已知国内 IP 直连，其他流量走 `Proxy`。各类网站共用这套规则。两个传输方式使用同一台服务器，无法应对整机离线。
+
+- 每天更新 6 个 [Loyalsoldier 规则集](https://github.com/Loyalsoldier/clash-rules)。首次下载失败时，列表分流可能不完整。
+- Clash Verge Rev 管理本地端口和控制器。模板不再指定监听端口，独立运行 Mihomo 时需自行配置本地入口。
 - 默认通过 jsDelivr 下载规则。可在安装或更新前设置 `RULES_CDN_PREFIX=https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release`，也可以指定提供相同文件的可信 HTTPS 目录。
 
 ## DNS 优化
@@ -239,16 +249,16 @@ bash install.sh
 | 解析场景 | 默认上游 |
 | --- | --- |
 | 局域网名称、`.lan`、`.local`、`.home.arpa` | 系统 DNS |
-| `.cn`、国内直连列表、Apple、iCloud、Google 静态资源、系统联网检测及直连出口 | 阿里和腾讯 DoH，经 `DIRECT` |
+| `.cn`、国内直连列表、联网检测及直连出口 | 阿里和腾讯 DoH，经 `DIRECT` |
 | 其余域名的默认查询 | Cloudflare 和 Google DoH，经 `Proxy` |
 | DNS 服务器主机名的引导解析及节点域名解析 | `223.5.5.5` 和 `119.29.29.29`，普通 DNS |
 
-使用 `fake-ip` 时，局域网后缀、Windows、Apple 和 Android 联网检测域名及常用校时域名返回真实地址。DNS 按域名策略匹配，手动切换业务组时，域名解析仍可能使用原策略。客户端默认关闭 IPv6，可用 `CLASH_IPV6=true bash install.sh --update-subscription` 开启。更新时会沿用原模板的规则源和 IPv6 开关，显式传入时以新值为准。服务端出站策略保持不变。
+局域网后缀、联网检测和常用校时域名返回真实地址。模板默认关闭 IPv6。可用 `CLASH_IPV6=true bash install.sh --update-subscription` 开启。更新会沿用原模板的规则源和 IPv6 开关，显式传入时以新值为准。Clash Verge Rev 的 DNS 覆写可能改变最终配置。
 
 ### 服务端（Xray）
 
 - Xray 内置 DNS：`https://1.1.1.1/dns-query` + `https://dns.google/dns-query`（DoH）
-- freedom 出站 `domainStrategy: UseIPv4`，避免 VPS 系统 DNS 异常或 IPv6 回退问题
+- 完整安装使用 `IPOnDemand` 在路由阶段检查目标 IP，先阻止常用私网、回环和链路本地网段，再由 `freedom` 通过 IPv4 出站。
 
 ## 部署后管理
 
@@ -256,9 +266,9 @@ bash install.sh
 
 ```bash
 proxy-manager info       # 查看服务器信息、订阅地址、节点参数
-proxy-manager sub        # 仅输出订阅地址（方便复制）
-proxy-manager status     # 查看 Xray 和 Nginx 运行状态、端口监听
-proxy-manager test       # 测试 Xray 与 Nginx 配置是否合法
+proxy-manager sub        # 订阅地址或本地文件路径
+proxy-manager status     # 查看受管服务状态和端口
+proxy-manager test       # 测试受管服务配置
 proxy-manager start      # 启动所有服务
 proxy-manager stop       # 停止所有服务
 proxy-manager restart    # 重启所有服务
@@ -268,7 +278,7 @@ proxy-manager log        # 查看 Xray 最近 50 行日志
 proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书，加 -y 跳过确认）
 ```
 
-`proxy-manager test` 会同时检查 Xray 和 Nginx，任一项失败即返回非零退出码。`start`、`stop` 和 `restart` 也会分别报告两项服务的执行结果。
+本地模式下管理命令只管理 Xray，HTTP 模式还会管理 Nginx。
 
 ## 端口要求
 
@@ -278,8 +288,8 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 |-----|------|------|
 | 443 | TCP | Reality 主力节点 - Apple-Update（updates.cdn-apple.com） |
 | 8443 | TCP | VLESS TLS 备用节点（自签证书） |
-| 8880 | TCP | VLESS XHTTP CDN 兼容节点（Reality 安全层） |
-| 10707 | TCP | Clash 订阅 HTTP 端点（可修改） |
+| 8880 | TCP | VLESS XHTTP + Reality 直连备用 |
+| 10707 | TCP | 仅 HTTP 模式，安装时可通过 `SUB_PORT` 修改 |
 
 ## 客户端配置
 
@@ -307,7 +317,7 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 
 ## 系统优化参数
 
-脚本根据用户输入的带宽（交互模式）或默认 200Mbps（无人值守模式）智能计算内核参数：
+交互和无人值守安装默认都按 **500 Mbps** 计算缓冲区和队列。带宽值只用于参数计算，不限制或改变 VPS 实际带宽。
 
 - **BBR 拥塞控制** + `fq` 队列调度
 - **TCP 缓冲区**：根据带宽智能计算（公式：带宽 × 12500 字节，100ms RTT），上限 64MB，下限 1MB
@@ -316,7 +326,7 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 - **TCP Fast Open**：启用 TFO
 - **MTU 探测**：自动 PMTU 发现
 - **文件描述符**：系统级 1048576，服务级 131072
-- **Swap 优化**：swappiness=10，vfs_cache_pressure=50
+- **已有 Swap** 保留容量和启用状态，不再写入 `vm.swappiness` 和 `vm.vfs_cache_pressure`。
 - **时间戳/SACK/窗口缩放**：全部启用
 - **安全加固**：禁用源路由、重定向，启用 SYN Cookie
 
@@ -324,11 +334,11 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 
 | 带宽 | TCP 缓冲区 | 连接队列 | 适用场景 |
 |------|-----------|---------|----------|
-| 100 Mbps | 1 MB | 8192 | 低配 VPS |
-| 200 Mbps | 2 MB | 8192 | 常规代理（默认） |
-| 500 Mbps | 6 MB | 16384 | 中高配服务器 |
-| 1000 Mbps | 12 MB | 16384 | 千兆服务器 |
-| 2000+ Mbps | 25 MB | 32768 | 万兆/高并发 |
+| 100 Mbps | 1,250,000 B | 8192 | 低带宽 |
+| 200 Mbps | 2,500,000 B | 8192 | 常规 |
+| **500 Mbps** | **6,250,000 B** | **16384** | **默认** |
+| 1000 Mbps | 12,500,000 B | 16384 | 千兆 |
+| 2000 Mbps | 25,000,000 B | 32768 | 多千兆 |
 
 ## 安装依赖
 
@@ -340,7 +350,7 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 | unzip | Xray 压缩包解压 |
 | jq | JSON 解析（配置管理） |
 | openssl | 证书生成、随机数 |
-| nginx | 订阅文件 HTTP 服务 |
+| nginx | 仅 HTTP 订阅模式安装 |
 | haveged | 随机数生成（可选，失败不中断） |
 
 ## 安全说明
@@ -354,6 +364,12 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 - **配置预检**：jq 验证 JSON 合法性 + `xray run -test` 语义校验，不合格中止部署并回滚；Reality dest 在 Step 7 额外进行 TLS1.3 + h2 预检并自动替补
 
 ## 版本更新说明
+
+### v4.7.0
+
+- 订阅仅保留 `Proxy` 和 `Auto`，移除业务规则、购物跳转例外及固定监听端口。
+- 默认 500 Mbps。无人值守仅在缺少 Swap 时按物理内存的一半创建。
+- 新增 `--local-only` 和 `SUB_PORT`，纠正 XHTTP + Reality 的 CDN 说明。完整安装增加服务端私网访问限制。
 
 ### v4.6.0
 
@@ -540,7 +556,7 @@ python3 tests/test_install.py
 ## 技术栈
 
 - **核心**：Xray-core（VLESS + Reality + Vision + XHTTP）；Fragment 分片在 Clash 订阅侧生效
-- **Web 服务**：Nginx
+- **Web 服务** 仅 HTTP 模式使用 Nginx
 - **配置格式**：JSON（Xray）、YAML（Clash Meta）
 - **加密**：X25519（Reality）、ECC P-256（自签 TLS）
 - **内核优化**：BBR、FQ、TCP Fast Open

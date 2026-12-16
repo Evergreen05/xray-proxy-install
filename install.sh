@@ -4,7 +4,8 @@ set -e -o pipefail
 export LC_ALL=C
 
 # ============================================
-# Xray Proxy Install Script v4.6.0
+# Xray Proxy Install Script v4.7.0
+# v4.7.0: 精简订阅，保留已有 Swap，统一带宽默认值，支持仅生成本地订阅
 # v4.6.0: 订阅单独更新，按域名分配 DNS，增加自动回退、应用策略和广告开关
 # Protocol: VLESS + Reality + Vision + Fragment（Fragment 在客户端订阅侧生效）
 # v4.5.8: 覆盖安装失败恢复受管文件与服务，隔离订阅目录，健康检查失败返回非零
@@ -48,21 +49,24 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 # 单一版本源：改这里即可同步 install.sh 头部注释与 proxy-manager 输出
-SCRIPT_VERSION="v4.6.0"
+SCRIPT_VERSION="v4.7.0"
 
 # 非交互模式支持
 AUTO_YES=0
 UPDATE_SUB=0
+LOCAL_ONLY=0
 for arg in "$@"; do
     case "$arg" in
         -y|--yes) AUTO_YES=1 ;;
         --update-subscription) UPDATE_SUB=1 ;;
+        --local-only) LOCAL_ONLY=1 ;;
         -h|--help)
-            echo "用法: bash install.sh [-y|--yes] [--update-subscription] [-h|--help]"
-            echo "  -y, --yes   无人值守模式（自动确认所有提示）"
+            echo "用法: bash install.sh [-y|--yes] [--local-only] 或 bash install.sh --update-subscription"
+            echo "  -y, --yes   无人值守（无 Swap 时创建内存一半的 Swap，默认 500 Mbps）"
+            echo "  --local-only  仅生成本地订阅文件，不安装或管理 Nginx，不开放订阅端口"
             echo "  --update-subscription  只更新 Clash 订阅模板，保留节点和服务"
             echo "  -h, --help  显示帮助"
-            echo "  可选环境变量: CLASH_IPV6=true|false，RULES_CDN_PREFIX=https://..."
+            echo "  可选环境变量: CLASH_IPV6=true|false，RULES_CDN_PREFIX=https://...，SUB_PORT=10707"
             exit 0
             ;;
         *)
@@ -180,7 +184,7 @@ rollback() {
         service_manage restart nginx || warn "原 Nginx 服务恢复失败，请检查日志"
     fi
     if (( SWAP_CREATED )); then
-        if ! grep -qE '^/swapfile[[:space:]]' /proc/swaps || swapoff /swapfile; then
+        if awk '$1 == "/swapfile" { active=1 } END { exit active }' /proc/swaps || swapoff /swapfile; then
             rm -f /swapfile
             if (( FSTAB_ADDED )); then
                 sed -i '\|^/swapfile none swap sw,nofail 0 0$|d' /etc/fstab
@@ -390,18 +394,12 @@ render_clash() {
     local provider behavior
     cat << CLASHEOF
 # xray-proxy-install ${SCRIPT_VERSION}
-mixed-port: 7890
-allow-lan: false
-bind-address: '*'
 mode: rule
 log-level: info
 ipv6: ${CLASH_IPV6}
-external-controller: '127.0.0.1:9090'
 # 延迟测试统一计时 + TCP 并发拨号，降低握手延迟
 unified-delay: true
 tcp-concurrent: true
-# 启用进程匹配，applications 规则集中的 PROCESS-NAME 规则才能生效
-find-process-mode: strict
 # 记住手动选择的节点 + fake-ip 缓存，客户端重启不丢
 profile:
   store-selected: true
@@ -454,9 +452,6 @@ dns:
     'time.apple.com': *domestic
     '+.cn': *domestic
     'rule-set:direct': *domestic
-    'rule-set:icloud': *domestic
-    'rule-set:apple': *domestic
-    'rule-set:google': *domestic
 
 proxies:
 ${CLASH_PROXIES}
@@ -464,8 +459,10 @@ ${CLASH_PROXIES}
 proxy-groups:
   - name: Proxy
     type: select
-    proxies: [Auto, Reality, XHTTP, TLS]
-  # 依次检查实际节点。自签 TLS 仅允许手选。
+    proxies:
+      - Auto
+${GROUP_REALITY}${GROUP_XHTTP}${GROUP_TLS}
+  # 按顺序检测实际节点，自签 TLS 只能手选。
   - name: Auto
     type: fallback
     url: https://www.gstatic.com/generate_204
@@ -474,37 +471,12 @@ proxy-groups:
     timeout: 5000
     lazy: true
     proxies:
-${GROUP_REALITY}${GROUP_XHTTP}  - name: Reality
-    type: select
-    proxies:
-${GROUP_REALITY}  - name: XHTTP
-    type: select
-    proxies:
-${GROUP_XHTTP}  - name: TLS
-    type: select
-    proxies:
-${GROUP_TLS}
-  # PASS 让流量继续匹配后面的业务规则。
-  - {name: 广告拦截, type: select, proxies: [REJECT, PASS]}
-  - {name: AI, type: select, proxies: &remote [Proxy, Reality, XHTTP, TLS, DIRECT]}
-  - {name: Google, type: select, proxies: *remote}
-  - {name: YouTube, type: select, proxies: *remote}
-  - {name: Telegram, type: select, proxies: *remote}
-  - {name: 流媒体, type: select, proxies: *remote}
-  - {name: 电商, type: select, proxies: *remote}
-  - {name: GitHub, type: select, proxies: *remote}
-  - {name: Apple, type: select, proxies: &local [DIRECT, Proxy, Reality, XHTTP, TLS]}
-  - {name: Microsoft, type: select, proxies: *local}
-  - {name: 游戏下载, type: select, proxies: *local}
-  - {name: Google静态, type: select, proxies: *local}
-  - {name: 漏网之鱼, type: select, proxies: [Proxy, DIRECT]}
-
+${GROUP_REALITY}${GROUP_XHTTP}
 rule-providers:
 CLASHEOF
-    for provider in reject icloud apple google proxy direct private telegramcidr cncidr lancidr applications; do
+    for provider in reject proxy direct private cncidr lancidr; do
         case "$provider" in
             *cidr) behavior=ipcidr ;;
-            applications) behavior=classical ;;
             *) behavior=domain ;;
         esac
         cat << PROVIDER
@@ -533,8 +505,6 @@ rules:
   - DOMAIN-SUFFIX,pool.ntp.org,DIRECT
   - DOMAIN,time.windows.com,DIRECT
   - DOMAIN,time.apple.com,DIRECT
-  - DOMAIN,clash.razord.top,DIRECT
-  - DOMAIN,yacd.haishan.me,DIRECT
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
@@ -546,87 +516,13 @@ rules:
   - IP-CIDR6,fe80::/10,DIRECT,no-resolve
   - RULE-SET,lancidr,DIRECT,no-resolve
   - RULE-SET,private,DIRECT
-  - RULE-SET,applications,DIRECT
-
-  # 只放行指定的购物跳转主机，避免整域放行。
-  - DOMAIN,www.googleadservices.com,电商
-  - DOMAIN,click.linksynergy.com,电商
-  - RULE-SET,reject,广告拦截
-
-  # 细分域名先于所属平台与通用规则。
-  - DOMAIN-SUFFIX,openai.com,AI
-  - DOMAIN-SUFFIX,chatgpt.com,AI
-  - DOMAIN-SUFFIX,oaistatic.com,AI
-  - DOMAIN-SUFFIX,oaiusercontent.com,AI
-  - DOMAIN-SUFFIX,anthropic.com,AI
-  - DOMAIN-SUFFIX,claude.ai,AI
-  - DOMAIN-SUFFIX,claude.com,AI
-  - DOMAIN-SUFFIX,gemini.google.com,AI
-  - DOMAIN-SUFFIX,aistudio.google.com,AI
-  - DOMAIN,generativelanguage.googleapis.com,AI
-  - DOMAIN,copilot.microsoft.com,AI
-  - DOMAIN-SUFFIX,perplexity.ai,AI
-  - DOMAIN-SUFFIX,youtube.com,YouTube
-  - DOMAIN-SUFFIX,youtu.be,YouTube
-  - DOMAIN-SUFFIX,youtube-nocookie.com,YouTube
-  - DOMAIN-SUFFIX,googlevideo.com,YouTube
-  - DOMAIN-SUFFIX,ytimg.com,YouTube
-  - DOMAIN,youtubei.googleapis.com,YouTube
-  - DOMAIN,youtube.googleapis.com,YouTube
-  - DOMAIN-SUFFIX,telegram.org,Telegram
-  - DOMAIN-SUFFIX,telegram.me,Telegram
-  - DOMAIN-SUFFIX,t.me,Telegram
-  - DOMAIN-SUFFIX,telegra.ph,Telegram
-  - RULE-SET,telegramcidr,Telegram,no-resolve
-  - DOMAIN-SUFFIX,netflix.com,流媒体
-  - DOMAIN-SUFFIX,netflix.net,流媒体
-  - DOMAIN-SUFFIX,nflxvideo.net,流媒体
-  - DOMAIN-SUFFIX,nflximg.net,流媒体
-  - DOMAIN-SUFFIX,disneyplus.com,流媒体
-  - DOMAIN-SUFFIX,dssott.com,流媒体
-  - DOMAIN-SUFFIX,spotify.com,流媒体
-  - DOMAIN-SUFFIX,scdn.co,流媒体
-  - DOMAIN-SUFFIX,primevideo.com,流媒体
-  - DOMAIN-SUFFIX,amazon.com,电商
-  - DOMAIN-SUFFIX,amazon.co.jp,电商
-  - DOMAIN-SUFFIX,amazon.co.uk,电商
-  - DOMAIN-SUFFIX,amazon.de,电商
-  - DOMAIN-SUFFIX,ebay.com,电商
-  - DOMAIN-SUFFIX,etsy.com,电商
-  - DOMAIN-SUFFIX,shopify.com,电商
-  - DOMAIN-SUFFIX,myshopify.com,电商
-  - DOMAIN-SUFFIX,paypal.com,电商
-  - DOMAIN-SUFFIX,paypalobjects.com,电商
-  - DOMAIN-SUFFIX,github.com,GitHub
-  - DOMAIN-SUFFIX,github.io,GitHub
-  - DOMAIN-SUFFIX,githubassets.com,GitHub
-  - DOMAIN-SUFFIX,githubusercontent.com,GitHub
-  - DOMAIN-SUFFIX,steamcontent.com,游戏下载
-  - DOMAIN-SUFFIX,steamserver.net,游戏下载
-  - DOMAIN-SUFFIX,steamusercontent.com,游戏下载
-  - DOMAIN-SUFFIX,download.epicgames.com,游戏下载
-  - DOMAIN-SUFFIX,windowsupdate.com,Microsoft
-  - DOMAIN-SUFFIX,windowsupdate.microsoft.com,Microsoft
-  - DOMAIN-SUFFIX,download.microsoft.com,Microsoft
-  - DOMAIN-SUFFIX,office.com,Microsoft
-  - DOMAIN-SUFFIX,microsoft.com,Microsoft
-  - DOMAIN-SUFFIX,microsoftonline.com,Microsoft
-  - DOMAIN-SUFFIX,apple.com,Apple
-  - DOMAIN-SUFFIX,icloud.com,Apple
-  - RULE-SET,icloud,Apple
-  - RULE-SET,apple,Apple
-  - RULE-SET,google,Google静态
-  - DOMAIN-SUFFIX,google.com,Google
-  - DOMAIN-SUFFIX,googleapis.com,Google
-  - DOMAIN-SUFFIX,gstatic.com,Google
-  - DOMAIN-SUFFIX,googleusercontent.com,Google
-
+  - RULE-SET,reject,REJECT
   - DOMAIN-SUFFIX,cn,DIRECT
   - RULE-SET,proxy,Proxy
   - RULE-SET,direct,DIRECT
   # 已知 IP 才检查网段，避免对剩余每个域名额外发起一次 DNS 查询。
   - RULE-SET,cncidr,DIRECT,no-resolve
-  - MATCH,漏网之鱼
+  - MATCH,Proxy
 RULES
 }
 
@@ -683,9 +579,14 @@ update_subscription() {
     mv -f "$STAGED_SUB" "$target"
     STAGED_SUB=""
     log "Clash 订阅已更新至 $SCRIPT_VERSION，备份: $backup"
-    log "请在客户端刷新原订阅。节点和服务未更改。"
+    if grep -Fxq 'LOCAL_ONLY="1"' "$env_file"; then
+        log "请重新下载并导入 clash.yaml。节点和服务未更改。"
+    else
+        log "请在客户端刷新原订阅。节点和服务未更改。"
+    fi
 }
 
+if (( UPDATE_SUB && LOCAL_ONLY )); then error "--local-only 仅用于安装，不可与订阅更新同时使用"; fi
 if (( UPDATE_SUB )); then
     update_subscription
     DEPLOY_SUCCESS=1
@@ -746,7 +647,20 @@ rebuild_derived_vars() {
 rebuild_derived_vars
 
 # 订阅端点
-SUB_PORT=10707
+OLD_SUB_PORT=""
+if [[ -f /etc/proxy-manager.env ]]; then
+    OLD_SUB_PORT=$(sed -n 's/^SUB_PORT="\([0-9]*\)"$/\1/p' /etc/proxy-manager.env)
+fi
+SUB_PORT=${SUB_PORT:-${OLD_SUB_PORT:-10707}}
+if [[ ! "$SUB_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( SUB_PORT > 65535 )) ||
+   [[ " ${PROXY_PORTS[*]} " == *" $SUB_PORT "* ]]; then
+    error "SUB_PORT 必须是 1–65535 之间的独立端口"
+fi
+if [[ -f /etc/proxy-manager.env ]] && grep -Fxq 'LOCAL_ONLY="1"' /etc/proxy-manager.env; then
+    LOCAL_ONLY=1
+fi
+SERVICES=(xray)
+if (( ! LOCAL_ONLY )); then SERVICES+=(nginx); fi
 
 # ============================================
 # 跨平台支持函数
@@ -900,34 +814,78 @@ check_port() {
     fi
 }
 
-# 创建 swapfile：fallocate 优先，dd 兜底（BusyBox dd 不支持 status=progress 等 GNU 专有参数）
-# 任一步失败返回非零，由调用方兜底处理；Swap 属可选增强，失败不得中止部署
-create_swapfile() {
-    local size_mb=$1
-    { fallocate -l "${size_mb}M" /swapfile 2>/dev/null \
-        || dd if=/dev/zero of=/swapfile bs=1M count="$size_mb"; } \
-    && chmod 600 /swapfile \
-    && mkswap /swapfile >/dev/null 2>&1
+# 未启用的 Swap 分区、文件和 zram 也可能已经设置为开机启用。
+# 无法判断现状时不修改磁盘。绝不重建、启用或停用用户已有的 Swap。
+has_swap_config() {
+    local path
+    [[ "$SWAP_KIB" == 0 && -r /proc/swaps ]] || return 0
+    awk 'NR > 1 && NF { used=1 } END { exit (used || !NR) }' /proc/swaps || return 0
+    if [[ -e /etc/fstab || -L /etc/fstab ]]; then
+        [[ -f /etc/fstab && ! -L /etc/fstab ]] || return 0
+        awk '!/^[[:space:]]*#/ && ($3 == "swap" || $1 == "/swapfile") { found=1 }
+             END { exit found }' /etc/fstab || return 0
+    fi
+    for path in /swapfile /swap.img /swapfile.img /swapfile1 /etc/systemd/system/*.swap \
+                /etc/systemd/zram-generator.conf /etc/systemd/zram-generator.conf.d/*.conf; do
+        if [[ -e "$path" || -L "$path" ]]; then return 0; fi
+    done
+    return 1
 }
 
-# 激活新建的 swapfile 并按需写入 fstab；结果经全局变量 SWAP_OK 反馈（1=成功启用）。
-# 失败路径清理残留文件（fallocate/dd 已真实占用磁盘），不中止部署
-setup_swapfile() {
-    SWAP_OK=0
-    if swapon /swapfile 2>/dev/null; then
-        SWAP_OK=1
-    else
-        warn "Swap 启用失败（容器环境可能不支持），将继续部署"
-        rm -f /swapfile
+create_swapfile() {
+    local size_mb=$1 avail tool
+    avail=$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}') || avail=""
+    if [[ ! "$avail" =~ ^[0-9]+$ ]] || (( avail < size_mb + 256 )); then
+        warn "根分区空间不足或无法确认余量，跳过 Swap（需额外保留 256 MiB）"
         return 0
     fi
-    # 仅在 swap 实际启用成功时才写入 fstab，避免每次开机产生挂载失败日志；
-    # 锚定行首匹配，避免误判其他包含 /swapfile 子串的挂载点
-    if ! grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
-        echo '/swapfile none swap sw,nofail 0 0' >> /etc/fstab
-        FSTAB_ADDED=1
+    for tool in mkswap swapon swapoff; do
+        if ! command -v "$tool" >/dev/null; then
+            warn "缺少 $tool，跳过 Swap"
+            return 0
+        fi
+    done
+
+    # 先独占创建私有文件，再分配空间。仅登记本次新建的文件以便回滚。
+    if ! (umask 077; set -o noclobber; : > /swapfile) 2>/dev/null; then
+        warn "无法独占创建 /swapfile，保留当前状态"
+        return 0
     fi
-    return 0
+    SWAP_CREATED=1
+    if ! { fallocate -l "${size_mb}M" /swapfile 2>/dev/null ||
+           dd if=/dev/zero of=/swapfile bs=1M count="$size_mb"; } ||
+       ! mkswap /swapfile >/dev/null 2>&1 || ! swapon /swapfile 2>/dev/null; then
+        warn "创建或启用 Swap 失败，跳过 Swap 继续安装"
+        rm -f /swapfile
+        SWAP_CREATED=0
+        return 0
+    fi
+    if [[ -s /etc/fstab && -n "$(tail -c 1 /etc/fstab)" ]]; then
+        printf '\n' >> /etc/fstab
+    fi
+    printf '%s\n' '/swapfile none swap sw,nofail 0 0' >> /etc/fstab
+    FSTAB_ADDED=1
+    log "已创建并启用 ${size_mb} MiB Swap"
+}
+
+configure_swap() {
+    local answer size half=$(( RAM_KIB / 2048 ))
+    if has_swap_config; then
+        log "已有 Swap 或无法确认现状，保持原配置"
+        return 0
+    fi
+    if (( half < 1 )); then
+        warn "无法计算有效的 Swap 大小，跳过"
+        return 0
+    fi
+    size=$half
+    if (( ! AUTO_YES )); then
+        read -r -p "是否创建 Swap？[y/N] " answer || answer=""
+        if [[ "$answer" != [yY] ]]; then return 0; fi
+        read -r -p "Swap 大小（MiB，默认 $half）: " size || size=""
+        [[ "$size" =~ ^[1-9][0-9]{0,8}$ ]] || size=$half
+    fi
+    create_swapfile "$size"
 }
 
 # 提取 IP 地址（不使用 grep -P）
@@ -968,110 +926,14 @@ if command -v timedatectl &>/dev/null; then
 fi
 
 # ============================================
-# 2. 内存检查与 Swap 配置
+# 2. 检查当前内存与 Swap。端口预检通过后再分配磁盘。
 # ============================================
-step "内存检查与 Swap 配置"
-
-TOTAL_RAM_MB=$(awk '/MemTotal/ {printf "%d", ($2+512)/1024}' /proc/meminfo)
-TOTAL_SWAP_MB=$(awk '/SwapTotal/ {printf "%d", ($2+512)/1024}' /proc/meminfo)
-
-echo ""
-echo -e "${CYAN}========== 内存检查 ==========${NC}"
-echo -e "${GREEN}物理内存:${NC}  ${TOTAL_RAM_MB} MB"
-echo -e "${GREEN}Swap 大小:${NC} ${TOTAL_SWAP_MB} MB"
-echo ""
-
-if [ "$AUTO_YES" -eq 1 ]; then
-    # 无人值守模式：不配置虚拟内存，跳过
-    log "无人值守模式，跳过 Swap 配置"
-else
-    echo -e "${YELLOW}是否配置 Swap 虚拟内存？${NC}"
-    echo -e "  ${GREEN}y${NC} - 配置（推荐物理内存 ≤ 2GB 的服务器）"
-    echo -e "  ${GREEN}n${NC} - 跳过"
-    read -r -p "请选择 [y/n]: " CONFIG_SWAP || CONFIG_SWAP=""
-    CONFIG_SWAP=${CONFIG_SWAP:-n}
-
-    if [[ "$CONFIG_SWAP" == "y" || "$CONFIG_SWAP" == "Y" ]]; then
-        # 推荐值：物理内存的 2 倍，上限 4096MB，下限 512MB
-        RECOMMEND_SWAP=$(( TOTAL_RAM_MB * 2 ))
-        [ "$RECOMMEND_SWAP" -gt 4096 ] && RECOMMEND_SWAP=4096
-        [ "$RECOMMEND_SWAP" -lt 512 ] && RECOMMEND_SWAP=512
-        echo -e "${CYAN}请输入 Swap 大小（MB），推荐 ${RECOMMEND_SWAP} MB：${NC}"
-        read -r -p "Swap 大小 [MB]: " SWAP_SIZE_MB || SWAP_SIZE_MB=""
-        SWAP_SIZE_MB=${SWAP_SIZE_MB:-$RECOMMEND_SWAP}
-        # 校验输入为纯数字，否则回退推荐值
-        if ! [[ "$SWAP_SIZE_MB" =~ ^[0-9]+$ ]]; then
-            warn "输入无效，使用推荐值 ${RECOMMEND_SWAP} MB"
-            SWAP_SIZE_MB=$RECOMMEND_SWAP
-        fi
-        [ "$SWAP_SIZE_MB" -lt 64 ] && SWAP_SIZE_MB=64
-
-        log "开始配置 ${SWAP_SIZE_MB} MB Swap..."
-        SWAP_OK=0
-
-        # 磁盘空间预检（含 mkswap 开销，多留 200MB）
-        AVAIL_MB=$(df -m / 2>/dev/null | awk 'NR==2{print $4}')
-        if [ -n "$AVAIL_MB" ] && [ "$AVAIL_MB" -lt $((SWAP_SIZE_MB + 200)) ]; then
-            warn "根分区剩余空间不足 (${AVAIL_MB} MB < $((SWAP_SIZE_MB + 200)) MB)，Swap 创建可能失败"
-        fi
-
-        if [[ -L /swapfile ]]; then
-            warn "检测到 /swapfile 为符号链接，跳过 Swap 配置"
-        elif [ -f /swapfile ]; then
-            warn "检测到已存在 /swapfile"
-            SWAP_CUR_SIZE=$(du -h /swapfile 2>/dev/null | awk '{print $1}')
-            echo -e "当前大小: ${SWAP_CUR_SIZE}"
-            echo -e "${YELLOW}是否重新创建为 ${SWAP_SIZE_MB} MB？(y/n)${NC}"
-            read -r -p "请选择: " RECREATE_SWAP || RECREATE_SWAP=""
-            RECREATE_SWAP=${RECREATE_SWAP:-n}
-            if [[ "$RECREATE_SWAP" != "y" && "$RECREATE_SWAP" != "Y" ]]; then
-                log "保留现有 Swap"
-                if grep -q '/swapfile' /proc/swaps 2>/dev/null; then
-                    # 已激活时 swapon 会报 busy，直接视为可用，避免误报
-                    SWAP_OK=1
-                elif swapon /swapfile 2>/dev/null; then
-                    SWAP_OK=1
-                else
-                    warn "现有 Swap 无法启用（容器环境可能不支持）"
-                fi
-            else
-                # 用户已确认替换旧 Swap：旧文件无法复原，回滚时保留新文件是损失最小的终态，
-                # 因此重建场景不加回滚项（仅全新创建才回滚，见下方分支）
-                if grep -qE '^/swapfile[[:space:]]' /proc/swaps && ! swapoff /swapfile; then
-                    error "无法停用现有 Swap，已保留原文件"
-                fi
-                rm -f /swapfile
-                log "创建 ${SWAP_SIZE_MB} MB Swap 文件..."
-                if create_swapfile "$SWAP_SIZE_MB"; then
-                    setup_swapfile
-                else
-                    warn "Swap 文件创建失败（文件系统/容器可能不支持），跳过 Swap 继续部署"
-                    rm -f /swapfile
-                fi
-                [ "$SWAP_OK" -eq 1 ] && log "${SWAP_SIZE_MB} MB Swap 创建成功"
-            fi
-        else
-            log "创建 ${SWAP_SIZE_MB} MB Swap 文件..."
-            SWAP_CREATED=1
-            if create_swapfile "$SWAP_SIZE_MB"; then
-                setup_swapfile
-            else
-                warn "Swap 文件创建失败（文件系统/容器可能不支持），跳过 Swap 继续部署"
-                rm -f /swapfile
-            fi
-            [ "$SWAP_OK" -eq 1 ] && log "${SWAP_SIZE_MB} MB Swap 创建成功"
-        fi
-
-        TOTAL_SWAP_MB=$(awk '/SwapTotal/ {print int($2/1024)}' /proc/meminfo)
-        echo ""
-        echo -e "${GREEN}内存配置完成:${NC}"
-        echo -e "  物理内存: ${TOTAL_RAM_MB} MB"
-        echo -e "  Swap 大小: ${TOTAL_SWAP_MB} MB"
-        echo -e "  总可用: $((TOTAL_RAM_MB + TOTAL_SWAP_MB)) MB"
-    else
-        log "已跳过 Swap 配置"
-    fi
-fi
+step "内存与 Swap 检查"
+RAM_KIB=$(awk '$1=="MemTotal:" {print $2; exit}' /proc/meminfo)
+SWAP_KIB=$(awk '$1=="SwapTotal:" {print $2; exit}' /proc/meminfo)
+[[ "$RAM_KIB" =~ ^[1-9][0-9]*$ ]] || error "无法读取物理内存"
+TOTAL_RAM_MB=$(( (RAM_KIB + 512) / 1024 ))
+log "物理内存: ${TOTAL_RAM_MB} MiB，现有 Swap: ${SWAP_KIB:-未知} KiB"
 
 # ============================================
 # 3. 环境检查与端口冲突检测
@@ -1083,7 +945,7 @@ XRAY_PREINSTALLED=0
 XRAY_WAS_RUNNING=0
 NGINX_WAS_RUNNING=0
 is_service_active xray 2>/dev/null && XRAY_WAS_RUNNING=1
-is_service_active nginx 2>/dev/null && NGINX_WAS_RUNNING=1
+if (( ! LOCAL_ONLY )) && is_service_active nginx; then NGINX_WAS_RUNNING=1; fi
 if command -v xray &>/dev/null || (( XRAY_WAS_RUNNING )) || [[ -e /usr/local/etc/xray/config.json ]]; then
     XRAY_PREINSTALLED=1
     warn "检测到已有 Xray，覆盖前将备份配置"
@@ -1095,9 +957,13 @@ NGINX_CONFIGS=(
 )
 HAS_OLD_SUB=0
 for conf in "${NGINX_CONFIGS[@]}"; do
-    if [[ -f "$conf" ]]; then HAS_OLD_SUB=1; fi
+    if [[ -e "$conf" || -L "$conf" ]]; then HAS_OLD_SUB=1; fi
 done
-if check_port "$SUB_PORT" && ! (( NGINX_WAS_RUNNING && HAS_OLD_SUB )); then
+if (( LOCAL_ONLY && HAS_OLD_SUB )); then
+    error "检测到已有 HTTP 订阅配置。请先处理旧端点，以免本地模式仍可从公网访问"
+fi
+if (( ! LOCAL_ONLY )) && check_port "$SUB_PORT" &&
+   { (( ! NGINX_WAS_RUNNING || ! HAS_OLD_SUB )) || [[ "$SUB_PORT" != "${OLD_SUB_PORT:-10707}" ]]; }; then
     error "订阅端口 $SUB_PORT 已被占用，请先处理端口冲突"
 fi
 check_proxy_ports() {
@@ -1110,6 +976,7 @@ check_proxy_ports() {
 }
 # 已有 Xray 可能正在使用这些端口，延后至停服后检查。
 if (( ! XRAY_WAS_RUNNING )); then check_proxy_ports; fi
+configure_swap
 
 # ============================================
 # 4. 系统更新与依赖安装
@@ -1143,11 +1010,12 @@ fi
 
 log "安装依赖..."
 # 部分包管理器安装 nginx 后会立即启动服务。
-if (( ! NGINX_WAS_RUNNING )); then NGINX_TOUCHED=1; fi
+if (( ! LOCAL_ONLY && ! NGINX_WAS_RUNNING )); then NGINX_TOUCHED=1; fi
 if [[ "$PKG_MANAGER" =~ ^(dnf|yum)$ && "$DISTRO_ID" =~ ^(centos|rhel|almalinux|rocky|anolis|alinux|openeuler|euleros|virtuozzo|ol)$ ]]; then
     "$PKG_MANAGER" install -y -q epel-release 2>/dev/null || true
 fi
-ESSENTIALS=(curl unzip jq openssl nginx)
+ESSENTIALS=(curl unzip jq openssl)
+if (( ! LOCAL_ONLY )); then ESSENTIALS+=(nginx); fi
 command -v cmp &>/dev/null || ESSENTIALS+=(diffutils)
 OPTIONAL=(haveged)
 install_packages "${ESSENTIALS[@]}"
@@ -1167,44 +1035,34 @@ TCP_MEM_LOW=$(( TOTAL_RAM_MB * 256 / 4 ))
 TCP_MEM_PRESSURE=$(( TOTAL_RAM_MB * 512 / 4 ))
 TCP_MEM_HIGH=$(( TOTAL_RAM_MB * 768 / 4 ))
 
-# 根据用户带宽智能计算 TCP 缓冲区和连接队列
-# 公式：缓冲区 = 带宽(Mbps) × 1000000 / 8 × 0.1s(100ms RTT) = 带宽 × 12500 字节
-if [ "$AUTO_YES" -eq 1 ]; then
-    # 无人值守模式：使用默认参数（200Mbps 基准，4MB 缓冲区为预设默认值）
-    BANDWIDTH_MBPS=200
-    TCP_BUF_MAX=4194304
-    QUEUE_SIZE=8192
-    log "无人值守模式，使用默认网络参数（200Mbps 基准）"
-else
-    echo ""
-    echo -e "${CYAN}请输入服务器带宽（用于智能计算 TCP 缓冲区）：${NC}"
-    echo -e "  常见值: ${GREEN}100${NC}(百兆) / ${GREEN}200${NC} / ${GREEN}500${NC} / ${GREEN}1000${NC}(千兆)"
-    read -r -p "带宽 [Mbps，默认 200]: " BANDWIDTH_MBPS || BANDWIDTH_MBPS=""
-    BANDWIDTH_MBPS=${BANDWIDTH_MBPS:-200}
-    if ! [[ "$BANDWIDTH_MBPS" =~ ^[0-9]+$ ]]; then
-        warn "输入无效，使用默认 200 Mbps"
-        BANDWIDTH_MBPS=200
+# 交互与无人值守共用带宽默认值、缓冲区和队列计算。
+DEFAULT_BANDWIDTH=500
+BANDWIDTH_MBPS=$DEFAULT_BANDWIDTH
+if (( ! AUTO_YES )); then
+    read -r -p "带宽 [Mbps，默认 $DEFAULT_BANDWIDTH]: " input || input=""
+    if [[ -n "$input" ]]; then
+        if [[ "$input" =~ ^[0-9]{1,9}$ ]]; then
+            BANDWIDTH_MBPS=$((10#$input))
+        else
+            warn "输入无效，使用默认值 $DEFAULT_BANDWIDTH Mbps"
+        fi
     fi
-    [ "$BANDWIDTH_MBPS" -lt 10 ] && BANDWIDTH_MBPS=10
-    [ "$BANDWIDTH_MBPS" -gt 10000 ] && BANDWIDTH_MBPS=10000
-
-    # 缓冲区 = 带宽 × 12500 字节（100ms RTT），上限 64MB，下限 1MB
-    TCP_BUF_MAX=$(( BANDWIDTH_MBPS * 12500 ))
-    [ "$TCP_BUF_MAX" -gt 67108864 ] && TCP_BUF_MAX=67108864
-    [ "$TCP_BUF_MAX" -lt 1048576 ] && TCP_BUF_MAX=1048576
-
-    # 连接队列随带宽缩放
-    if [ "$BANDWIDTH_MBPS" -le 200 ]; then
-        QUEUE_SIZE=8192
-    elif [ "$BANDWIDTH_MBPS" -le 1000 ]; then
-        QUEUE_SIZE=16384
-    else
-        QUEUE_SIZE=32768
-    fi
-
-    TCP_BUF_MB=$(( TCP_BUF_MAX / 1048576 ))
-    log "带宽: ${BANDWIDTH_MBPS} Mbps → TCP 缓冲区: ${TCP_BUF_MB} MB, 连接队列: ${QUEUE_SIZE}"
 fi
+if (( BANDWIDTH_MBPS < 10 )); then BANDWIDTH_MBPS=10; fi
+if (( BANDWIDTH_MBPS > 10000 )); then BANDWIDTH_MBPS=10000; fi
+
+# 按 100 ms RTT 估算带宽时延积，限定在 1–64 MiB。
+TCP_BUF_MAX=$(( BANDWIDTH_MBPS * 12500 ))
+if (( TCP_BUF_MAX > 67108864 )); then TCP_BUF_MAX=67108864; fi
+if (( TCP_BUF_MAX < 1048576 )); then TCP_BUF_MAX=1048576; fi
+if (( BANDWIDTH_MBPS <= 200 )); then
+    QUEUE_SIZE=8192
+elif (( BANDWIDTH_MBPS <= 1000 )); then
+    QUEUE_SIZE=16384
+else
+    QUEUE_SIZE=32768
+fi
+log "带宽: ${BANDWIDTH_MBPS} Mbps，TCP 缓冲区: ${TCP_BUF_MAX} 字节，连接队列: $QUEUE_SIZE"
 
 prepare_files /etc/sysctl.d/99-proxy-optimized.conf
 SYSCTL_CHANGED=1
@@ -1285,10 +1143,6 @@ net.ipv4.icmp_echo_ignore_broadcasts=1
 net.ipv4.icmp_ignore_bogus_error_responses=1
 
 # --- UDP 缓冲区（复用 net.core.rmem_max/wmem_max，代理 UDP 中继/QUIC 时减少丢包）---
-
-# --- Swap 优化 ---
-vm.swappiness=10
-vm.vfs_cache_pressure=50
 SYSCTL
 
 # 替换动态计算值
@@ -1423,18 +1277,17 @@ valid_key_pair || error "无效的 X25519 密钥对"
 SHORT_ID=$(openssl rand -hex 8 2>/dev/null || true)
 [ -z "$SHORT_ID" ] && error "Short ID 生成失败"
 
-# 订阅路径
-# 根因修复：原写法 tr -dc ... < /dev/urandom | head -c 16 中，head 取满 16 字节后退出并
-# 关闭管道，tr 继续写入收到 SIGPIPE(141)；在 set -e + pipefail 下该赋值失败会让脚本
-# 无任何报错静默退出并触发回滚。改用 openssl 定长输出，无管道截断问题；失败时回退到内核 UUID。
-SUB_PATH=$(openssl rand -hex 8 2>/dev/null || true)
-[ -z "$SUB_PATH" ] && SUB_PATH=$(tr -dc 'a-f0-9' < /proc/sys/kernel/random/uuid 2>/dev/null | head -c 16 || true)
-[ -z "$SUB_PATH" ] && error "订阅路径生成失败"
+# 本地模式不生成 HTTP 访问凭据。
+SUB_PATH=""
+if (( ! LOCAL_ONLY )); then
+    SUB_PATH=$(openssl rand -hex 16 2>/dev/null || true)
+    [[ "$SUB_PATH" =~ ^[0-9a-f]{32}$ ]] || error "订阅路径生成失败"
+fi
 
 # 询问是否自定义订阅显示名称（客户端导入后显示的名称，来自 Content-Disposition filename）
 # 无人值守模式跳过，使用默认值 clash.yaml / nodes.txt
 SUB_DISPLAY_NAME=""
-if [ "$AUTO_YES" -eq 0 ]; then
+if (( ! AUTO_YES && ! LOCAL_ONLY )); then
     echo ""
     echo -e "${YELLOW}是否自定义订阅显示名称？${NC}"
     echo -e "  ${GREEN}y${NC} - 自定义（客户端导入后显示该名称，如 MyProxy）"
@@ -1751,7 +1604,17 @@ ${REALITY_INBOUNDS},
         }
     ],
     "routing": {
+        "domainStrategy": "IPOnDemand",
         "rules": [
+            {
+                "type": "field",
+                "ip": [
+                    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+                    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+                    "::/128", "::1/128", "fc00::/7", "fe80::/10"
+                ],
+                "outboundTag": "block"
+            },
             {
                 "type": "field",
                 "inboundTag": [${ROUTING_TAGS_JSON}],
@@ -1840,14 +1703,16 @@ step "生成 Clash 订阅配置"
 # 订阅不能放在其他站点的文档根目录。仅 Nginx 工作进程组可读两个 HTTP 响应文件。
 [[ ! -L /var/lib/xray-proxy && ! -L "$WEB_ROOT" ]] || error "订阅目录不能是符号链接"
 (umask 022; mkdir -p "$WEB_ROOT")
-# user 指令可指定额外的组，省略时使用该用户的主组。
-read -r NGINX_USER NGINX_GROUP < <(
-    awk -F '[[:space:];]+' '/^[[:space:]]*user[[:space:]]/ { sub(/^[[:space:]]+/, ""); print $2, $3; exit }' /etc/nginx/nginx.conf
-) || true
-if [[ -z "$NGINX_USER" ]]; then
-    NGINX_USER=$(nginx -V 2>&1 | sed -n 's/.*--user=\([^ ]*\).*/\1/p')
+if (( ! LOCAL_ONLY )); then
+    # user 指令可指定额外的组，省略时使用该用户的主组。
+    read -r NGINX_USER NGINX_GROUP < <(
+        awk -F '[[:space:];]+' '/^[[:space:]]*user[[:space:]]/ { sub(/^[[:space:]]+/, ""); print $2, $3; exit }' /etc/nginx/nginx.conf
+    ) || true
+    if [[ -z "$NGINX_USER" ]]; then
+        NGINX_USER=$(nginx -V 2>&1 | sed -n 's/.*--user=\([^ ]*\).*/\1/p')
+    fi
+    NGINX_GROUP=${NGINX_GROUP:-$(id -gn "${NGINX_USER:-nobody}")}
 fi
-NGINX_GROUP=${NGINX_GROUP:-$(id -gn "${NGINX_USER:-nobody}")}
 prepare_files "$WEB_ROOT/clash.yaml" "$WEB_ROOT/nodes.txt" "$WEB_ROOT/nodes_base64.txt"
 (umask 077; touch "$WEB_ROOT/clash.yaml" "$WEB_ROOT/nodes.txt" "$WEB_ROOT/nodes_base64.txt")
 
@@ -1889,14 +1754,21 @@ done
 printf '%s' "$VLESS_LINKS" > "$WEB_ROOT/nodes.txt"
 # GNU 与 BusyBox 的默认换行宽度不同，统一去掉换行。
 base64 < "$WEB_ROOT/nodes.txt" | tr -d '\n' > "$WEB_ROOT/nodes_base64.txt"
-chgrp "$NGINX_GROUP" "$WEB_ROOT/clash.yaml" "$WEB_ROOT/nodes_base64.txt"
-chmod 640 "$WEB_ROOT/clash.yaml" "$WEB_ROOT/nodes_base64.txt"
+if (( ! LOCAL_ONLY )); then
+    chgrp "$NGINX_GROUP" "$WEB_ROOT/clash.yaml" "$WEB_ROOT/nodes_base64.txt"
+    chmod 640 "$WEB_ROOT/clash.yaml" "$WEB_ROOT/nodes_base64.txt"
+fi
 log "VLESS 通用订阅已生成: ${WEB_ROOT}/nodes.txt"
 
 # ============================================
 # 11. 配置 Nginx 订阅端点
 # ============================================
-step "配置 Nginx 订阅端点"
+NGINX_DEFAULT_SYMLINK=0
+LEGACY_VHOSTS=0
+if (( LOCAL_ONLY )); then
+    step "本地订阅模式，跳过 Nginx 配置"
+else
+    step "配置 Nginx 订阅端点"
 
 NGINX_CONF="$NGINX_CONF_DIR/proxy-sub.conf"
 
@@ -1905,8 +1777,6 @@ mkdir -p "$NGINX_CONF_DIR"
 
 # 仅替换订阅配置，不移动默认站点，不删除用户的悬空链接。
 # 兼容旧版禁用的默认站点，重复安装时保留原有卸载标记。
-NGINX_DEFAULT_SYMLINK=0
-LEGACY_VHOSTS=0
 if [[ -f /etc/proxy-manager.env ]]; then
     grep -qx 'NGINX_DEFAULT_SYMLINK="1"' /etc/proxy-manager.env && NGINX_DEFAULT_SYMLINK=1
     if grep -qxE 'LEGACY_VHOSTS="1"|WEB_ROOT="(/usr/share/nginx/html|/var/www/html)"' /etc/proxy-manager.env; then
@@ -2040,6 +1910,8 @@ if command -v chcon &>/dev/null && command -v selinuxenabled &>/dev/null; then
 fi
 
 nginx -t || error "Nginx 配置错误，请检查上方日志"
+fi
+
 # ============================================
 # 12. 配置服务限制并启动
 # ============================================
@@ -2061,22 +1933,23 @@ Restart=always
 RestartSec=5
 SYSTEMD
 
-    mkdir -p /etc/systemd/system/nginx.service.d
-    prepare_files /etc/systemd/system/nginx.service.d/limits.conf
-    cat > /etc/systemd/system/nginx.service.d/limits.conf << 'SYSTEMD'
-[Service]
-LimitNOFILE=131072
-SYSTEMD
+    if (( ! LOCAL_ONLY )); then
+        mkdir -p /etc/systemd/system/nginx.service.d
+        prepare_files /etc/systemd/system/nginx.service.d/limits.conf
+        printf '%s\n' '[Service]' 'LimitNOFILE=131072' > /etc/systemd/system/nginx.service.d/limits.conf
+    fi
 
     systemctl daemon-reload 2>/dev/null || true
 fi
 
-# 先加载服务限制，再重启一次 Nginx。
-NGINX_TOUCHED=1
-if ! service_manage restart nginx 2>/dev/null; then
-    warn "Nginx 服务重启失败（配置已写入 ${NGINX_CONF}）"
-    journalctl -u nginx --no-pager -n 20 2>/dev/null || true
-    error "Nginx 服务重启失败，请检查上方日志"
+if (( ! LOCAL_ONLY )); then
+    # 先加载服务限制，再重启一次 Nginx。
+    NGINX_TOUCHED=1
+    if ! service_manage restart nginx 2>/dev/null; then
+        warn "Nginx 服务重启失败（配置已写入 ${NGINX_CONF}）"
+        journalctl -u nginx --no-pager -n 20 2>/dev/null || true
+        error "Nginx 服务重启失败，请检查上方日志"
+    fi
 fi
 
 # 启动失败不在此处中断，交由下方 is_service_active 检查输出 journalctl 诊断后再统一报错
@@ -2121,6 +1994,7 @@ REALITY_PORTS="${REALITY_PORTS[*]}"
 CDN_LABELS="${CDN_LABELS}"
 NODE_TYPES="Reality TLS XHTTP"
 WEB_ROOT="${WEB_ROOT}"
+LOCAL_ONLY="${LOCAL_ONLY}"
 NGINX_CONF_DIR="${NGINX_CONF_DIR}"
 SUB_PORT="${SUB_PORT}"
 SUB_PATH="${SUB_PATH}"
@@ -2164,6 +2038,9 @@ SUB_PORT=${SUB_PORT:-}
 SUB_PATH=${SUB_PATH:-}
 NGINX_DEFAULT_SYMLINK=${NGINX_DEFAULT_SYMLINK:-0}
 INSTALL_SERVER_IP=${INSTALL_SERVER_IP:-}
+LOCAL_ONLY=${LOCAL_ONLY:-0}
+SERVICES=(xray)
+if (( ! LOCAL_ONLY )); then SERVICES+=(nginx); fi
 
 service_manage() {
     local action=$1
@@ -2234,18 +2111,20 @@ show_info() {
     echo ""
     echo -e "${BLUE}========== 订阅信息 ==========${NC}"
     get_sub_url "$SERVER_IP" || warn "未找到订阅配置"
-    echo -e "${YELLOW}提示: 请确保云服务器安全组已放行端口 ${SUB_PORT:-10707}${NC}"
+    if (( ! LOCAL_ONLY )); then
+        echo -e "${YELLOW}提示: 请确保云服务器安全组已放行端口 ${SUB_PORT:-10707}${NC}"
+    fi
     echo ""
     echo -e "${BLUE}========== 节点信息 ==========${NC}"
     local _ncount _i _label _port
     _ncount=$(wc -w <<< "$CDN_LABELS")
-    echo -e "${YELLOW}共 $((_ncount * 3)) 个节点 = ${_ncount} 个伪装 CDN x 3 组 (Reality/TLS/XHTTP)${NC}"
+    echo -e "${YELLOW}共 $((_ncount * 3)) 个节点，按传输类型列出${NC}"
     for _type in $NODE_TYPES; do
         echo ""
         case "$_type" in
-            Reality) echo -e "${GREEN}[Reality 组 - 主力推荐]${NC}" ;;
-            TLS)     echo -e "${GREEN}[TLS 组 - 备用，自签证书，端口 8443]${NC}" ;;
-            XHTTP)   echo -e "${GREEN}[XHTTP 组 - Reality 安全层，端口 8880]${NC}" ;;
+            Reality) echo -e "${GREEN}[Reality - 主力推荐]${NC}" ;;
+            TLS)     echo -e "${GREEN}[TLS - 备用，自签证书，端口 8443]${NC}" ;;
+            XHTTP)   echo -e "${GREEN}[XHTTP - Reality 安全层，端口 8880]${NC}" ;;
             *)       echo -e "${GREEN}[${_type} 组]${NC}" ;;
         esac
         _i=1
@@ -2277,6 +2156,10 @@ load_subscription() {
 }
 
 get_sub_url() {
+    if (( LOCAL_ONLY )); then
+        printf '本地订阅文件\n  %s/clash.yaml\n  %s/nodes.txt\n' "$WEB_ROOT" "$WEB_ROOT"
+        return 0
+    fi
     local ip
     load_subscription || return 1
     ip=${1:-$(get_server_ip)}
@@ -2301,6 +2184,7 @@ test_config() {
         tail -5 <<< "$output"
         result=1
     fi
+    if (( LOCAL_ONLY )); then return "$result"; fi
     if output=$(nginx -t 2>&1); then
         echo -e "Nginx 配置: ${GREEN}通过${NC}"
     else
@@ -2313,22 +2197,26 @@ test_config() {
 
 case "$1" in
     status)
-        load_subscription || true
+        if (( ! LOCAL_ONLY )); then load_subscription || true; fi
         echo -e "${GREEN}=== Xray 服务状态 ===${NC}"
         if is_service_active xray; then echo "Xray: 运行中"; else echo "Xray: 未运行"; fi
         echo ""
-        echo -e "${GREEN}=== Nginx 服务状态 ===${NC}"
-        if is_service_active nginx; then echo "Nginx: 运行中"; else echo "Nginx: 未运行"; fi
-        echo ""
+        if (( ! LOCAL_ONLY )); then
+            echo -e "${GREEN}=== Nginx 服务状态 ===${NC}"
+            if is_service_active nginx; then echo "Nginx: 运行中"; else echo "Nginx: 未运行"; fi
+            echo ""
+        fi
         echo -e "${GREEN}=== 端口监听 ===${NC}"
         for port in $PROXY_PORTS; do
             if check_port "$port"; then echo -e "  端口 ${port}: ${GREEN}正常${NC}"; else echo -e "  端口 ${port}: ${RED}未监听${NC}"; fi
         done
-        if check_port "$SUB_PORT"; then echo -e "  端口 ${SUB_PORT} (订阅): ${GREEN}正常${NC}"; else echo -e "  端口 ${SUB_PORT} (订阅): ${RED}未监听${NC}"; fi
+        if (( ! LOCAL_ONLY )); then
+            if check_port "$SUB_PORT"; then echo -e "  端口 ${SUB_PORT} (订阅): ${GREEN}正常${NC}"; else echo -e "  端口 ${SUB_PORT} (订阅): ${RED}未监听${NC}"; fi
+        fi
         ;;
     start|stop|restart)
         result=0
-        for svc in xray nginx; do
+        for svc in "${SERVICES[@]}"; do
             if service_manage "$1" "$svc"; then
                 log "$svc $1 成功"
             else
@@ -2390,26 +2278,28 @@ case "$1" in
         fi
         rm -f /usr/local/etc/xray/config.json
         rm -f /etc/xray/server.crt /etc/xray/server.key
-        rm -f "$NGINX_CONF_DIR/proxy-sub.conf"
-        rm -f /etc/nginx/conf.d/proxy-sub.conf 2>/dev/null || true
-        rm -f /etc/nginx/http.d/proxy-sub.conf 2>/dev/null || true
-        rm -f /etc/nginx/sites-available/proxy-sub-secure
-        rm -f /etc/nginx/sites-enabled/proxy-sub-secure
-        # 仅处理旧版安装标记的备份。保留用户后来创建的同名站点。
-        if [[ "${LEGACY_VHOSTS:-0}" == 1 ]]; then
-            for f in /etc/nginx/conf.d/default.conf /etc/nginx/http.d/default.conf \
-                    /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default; do
-                if [[ -e "${f}.disabled-by-proxy" || -L "${f}.disabled-by-proxy" ]]; then
-                    if [[ -e "$f" || -L "$f" ]]; then
-                        warn "$f 已存在，保留旧备份 ${f}.disabled-by-proxy"
-                    else
-                        mv "${f}.disabled-by-proxy" "$f" || warn "恢复 $f 失败"
+        if (( ! LOCAL_ONLY )); then
+            rm -f "$NGINX_CONF_DIR/proxy-sub.conf"
+            rm -f /etc/nginx/conf.d/proxy-sub.conf 2>/dev/null || true
+            rm -f /etc/nginx/http.d/proxy-sub.conf 2>/dev/null || true
+            rm -f /etc/nginx/sites-available/proxy-sub-secure
+            rm -f /etc/nginx/sites-enabled/proxy-sub-secure
+            # 仅处理旧版安装标记的备份。保留用户后来创建的同名站点。
+            if [[ "${LEGACY_VHOSTS:-0}" == 1 ]]; then
+                for f in /etc/nginx/conf.d/default.conf /etc/nginx/http.d/default.conf \
+                        /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default; do
+                    if [[ -e "${f}.disabled-by-proxy" || -L "${f}.disabled-by-proxy" ]]; then
+                        if [[ -e "$f" || -L "$f" ]]; then
+                            warn "$f 已存在，保留旧备份 ${f}.disabled-by-proxy"
+                        else
+                            mv "${f}.disabled-by-proxy" "$f" || warn "恢复 $f 失败"
+                        fi
                     fi
+                done
+                if [[ "$NGINX_DEFAULT_SYMLINK" == 1 && -f /etc/nginx/sites-available/default &&
+                      ! -e /etc/nginx/sites-enabled/default && ! -L /etc/nginx/sites-enabled/default ]]; then
+                    ln -s /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default
                 fi
-            done
-            if [[ "$NGINX_DEFAULT_SYMLINK" == 1 && -f /etc/nginx/sites-available/default &&
-                  ! -e /etc/nginx/sites-enabled/default && ! -L /etc/nginx/sites-enabled/default ]]; then
-                ln -s /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default
             fi
         fi
         # 不清理公共站点根目录中的同名文件。
@@ -2420,22 +2310,23 @@ case "$1" in
         # 只删除本脚本写入的 drop-in，目录内若有用户自定义配置则保留（与 nginx 处理一致）
         rm -f /etc/systemd/system/xray.service.d/limits.conf
         rmdir /etc/systemd/system/xray.service.d 2>/dev/null || true
-        # 只删除本脚本写入的 drop-in，目录内若有用户自定义配置则保留
-        rm -f /etc/systemd/system/nginx.service.d/limits.conf
-        rmdir /etc/systemd/system/nginx.service.d 2>/dev/null || true
+        if (( ! LOCAL_ONLY )); then
+            # 只删除本脚本写入的 drop-in，目录内若有用户自定义配置则保留
+            rm -f /etc/systemd/system/nginx.service.d/limits.conf
+            rmdir /etc/systemd/system/nginx.service.d 2>/dev/null || true
+        fi
         rm -f /etc/proxy-manager.env /usr/local/bin/proxy-manager
         if command -v systemctl &>/dev/null; then
             systemctl daemon-reload 2>/dev/null || true
         fi
         result=0
         sysctl --system >/dev/null 2>&1 || true
-        # 恢复配置后重启 nginx，使默认 vhost 恢复生效、订阅端点移除
-        service_manage restart nginx || { warn "重启 Nginx 失败"; result=1; }
-        echo -e "${YELLOW}提示: 内核优化参数已从配置文件移除，已加载到内存的值将在重启后完全恢复${NC}"
-        if [ -f /swapfile ]; then
-            echo -e "${YELLOW}提示: 本脚本创建的 Swap（/swapfile 及 fstab 对应行）属系统级增强，卸载代理时有意保留；"
-            echo -e "如需移除请手动执行 swapoff /swapfile、rm -f /swapfile 并删除 fstab 对应行${NC}"
+        if (( ! LOCAL_ONLY )); then
+            # 恢复配置后重启 nginx，使默认 vhost 恢复生效、订阅端点移除
+            service_manage restart nginx || { warn "重启 Nginx 失败"; result=1; }
         fi
+        echo -e "${YELLOW}提示: 内核优化参数已从配置文件移除，已加载到内存的值将在重启后完全恢复${NC}"
+        echo "已保留系统原有的 Swap 配置"
         (( result == 0 )) || exit 1
         echo -e "${GREEN}卸载完成${NC}"
         ;;
@@ -2454,8 +2345,8 @@ case "$1" in
         echo "  rules     - 查看 Clash 规则路径"
         echo "  log       - 查看 Xray 日志"
         echo "  info      - 查看服务器和订阅信息"
-        echo "  sub       - 仅输出订阅地址"
-        echo "  test      - 测试 Xray 与 Nginx 配置"
+        echo "  sub       - 输出订阅地址或本地路径"
+        echo "  test      - 测试受管服务配置"
         echo "  uninstall - 卸载代理服务 (加 -y 跳过确认)"
         ;;
 esac
@@ -2488,17 +2379,23 @@ check_subscription() {
 }
 
 HEALTH_OK=1
-for svc in xray nginx; do
+for svc in "${SERVICES[@]}"; do
     if ! is_service_active "$svc"; then warn "$svc 未运行"; HEALTH_OK=0; fi
 done
 for port in "${PROXY_PORTS[@]}"; do
     if ! check_port "$port"; then warn "端口 $port 未监听"; HEALTH_OK=0; fi
 done
-check_subscription Clash "" "$WEB_ROOT/clash.yaml" || HEALTH_OK=0
-check_subscription VLESS "-vless" "$WEB_ROOT/nodes_base64.txt" || HEALTH_OK=0
+if (( LOCAL_ONLY )); then
+    [[ -s "$WEB_ROOT/clash.yaml" && -s "$WEB_ROOT/nodes.txt" && -s "$WEB_ROOT/nodes_base64.txt" ]] || HEALTH_OK=0
+else
+    check_subscription Clash "" "$WEB_ROOT/clash.yaml" || HEALTH_OK=0
+    check_subscription VLESS "-vless" "$WEB_ROOT/nodes_base64.txt" || HEALTH_OK=0
+fi
 (( HEALTH_OK )) || error "健康检查未通过，取消部署"
 service_manage enable xray 2>/dev/null || warn "无法设置 Xray 开机启动"
-service_manage enable nginx 2>/dev/null || warn "无法设置 Nginx 开机启动"
+if (( ! LOCAL_ONLY )); then
+    service_manage enable nginx 2>/dev/null || warn "无法设置 Nginx 开机启动"
+fi
 
 FIREWALLD_PENDING_RELOAD=0
 open_firewall_port() {
@@ -2537,7 +2434,9 @@ open_firewall_port() {
     fi
 }
 
-for port in "${PROXY_PORTS[@]}" "$SUB_PORT"; do
+LISTEN_PORTS=("${PROXY_PORTS[@]}")
+if (( ! LOCAL_ONLY )); then LISTEN_PORTS+=("$SUB_PORT"); fi
+for port in "${LISTEN_PORTS[@]}"; do
     open_firewall_port "$port"
 done
 
@@ -2557,7 +2456,7 @@ DEPLOY_SUCCESS=1
 # ============================================
 echo ""
 echo -e "${BLUE}╔══════════════════════════════════════════════════════════════╗${NC}"
-echo -e "${BLUE}║${NC}           ${GREEN}跨境电商网络代理部署完成!${NC}                          ${BLUE}║${NC}"
+echo -e "${BLUE}║${NC}           ${GREEN}Xray 代理部署完成!${NC}                               ${BLUE}║${NC}"
 echo -e "${BLUE}╚══════════════════════════════════════════════════════════════╝${NC}"
 echo ""
 echo -e "${CYAN}========== 服务器信息 ==========${NC}"
@@ -2566,17 +2465,19 @@ echo -e "${GREEN}UUID:${NC}          ${UUID}"
 echo -e "${GREEN}公钥:${NC}          ${PUBLIC_KEY}"
 echo -e "${GREEN}Short ID:${NC}      ${SHORT_ID}"
 echo ""
-echo -e "${CYAN}========== 订阅地址 ==========${NC}"
-echo -e "${GREEN}Clash 订阅（Clash Meta / v2rayN 6.x+）:${NC}"
-echo ""
-echo -e "${YELLOW}  http://${SERVER_IP}:${SUB_PORT}/${SUB_PATH}${NC}"
-echo ""
-echo -e "${GREEN}VLESS 通用订阅（v2rayN/v2rayNG/Shadowrocket 旧版）:${NC}"
-echo ""
-echo -e "${YELLOW}  http://${SERVER_IP}:${SUB_PORT}/${SUB_PATH}-vless${NC}"
-echo ""
-echo -e "${RED}  警告：订阅链接默认走 HTTP 明文，可能被中间人截获。${NC}"
-echo -e "${RED}  建议仅在可信网络使用，或执行以下命令把配置文件拉到本地：${NC}"
+if (( ! LOCAL_ONLY )); then
+    echo -e "${CYAN}========== 订阅地址 ==========${NC}"
+    echo -e "${GREEN}Clash 订阅（Clash Meta / v2rayN 6.x+）:${NC}"
+    echo ""
+    echo -e "${YELLOW}  http://${SERVER_IP}:${SUB_PORT}/${SUB_PATH}${NC}"
+    echo ""
+    echo -e "${GREEN}VLESS 通用订阅（v2rayN/v2rayNG/Shadowrocket 旧版）:${NC}"
+    echo ""
+    echo -e "${YELLOW}  http://${SERVER_IP}:${SUB_PORT}/${SUB_PATH}-vless${NC}"
+    echo ""
+    echo -e "${RED}  警告：订阅链接默认走 HTTP 明文，可能被中间人截获。${NC}"
+    echo -e "${RED}  建议仅在可信网络使用，或执行以下命令把配置文件拉到本地：${NC}"
+fi
 echo -e "${YELLOW}  scp root@${SERVER_IP}:${WEB_ROOT}/clash.yaml ./clash.yaml${NC}"
 echo -e "${YELLOW}  scp root@${SERVER_IP}:${WEB_ROOT}/nodes.txt ./nodes.txt${NC}"
 echo ""
@@ -2584,9 +2485,9 @@ echo -e "${GREEN}订阅文件:${NC}  ${WEB_ROOT}/clash.yaml"
 echo -e "${GREEN}VLESS 文件:${NC}  ${WEB_ROOT}/nodes.txt"
 echo ""
 echo -e "${CYAN}========== 节点信息 (共 $(( ${#REALITY_CDNS[@]} * 3 )) 个) ==========${NC}"
-echo -e "${YELLOW}Proxy 默认 Auto（Reality → XHTTP），可手选 Reality / XHTTP / 自签 TLS，每组 ${#REALITY_CDNS[@]} 个节点${NC}"
+echo -e "${YELLOW}Proxy 默认 Auto（Reality → XHTTP），亦可手选具体节点。自签 TLS 仅手选。${NC}"
 echo ""
-echo -e "${GREEN}[Reality 组 - 主力推荐]${NC}"
+echo -e "${GREEN}[Reality - 主力推荐]${NC}"
 for entry in "${REALITY_CDNS[@]}"; do
     _d="${entry%%|*}"; _r="${entry#*|}"; _p="${_r%%|*}"; _t="${_r#*|}"
     printf "  %-24s 端口 %-5s CDN: %s\n" "Reality-${_t}" "${_p}" "${_d}"
@@ -2597,23 +2498,18 @@ _tls_nodes=""
 for entry in "${REALITY_CDNS[@]}"; do _tls_nodes+="TLS-${entry##*|} / "; done
 echo "  ${_tls_nodes%/ }"
 echo ""
-echo -e "${GREEN}[XHTTP 组 - Reality 安全层，端口 8880]${NC}"
+echo -e "${GREEN}[XHTTP - Reality 安全层，端口 8880]${NC}"
 _xhttp_nodes=""
 for entry in "${REALITY_CDNS[@]}"; do _xhttp_nodes+="XHTTP-${entry##*|} / "; done
 echo "  ${_xhttp_nodes%/ }"
 echo ""
-echo -e "${CYAN}========== 一键部署 ==========${NC}"
-echo -e "${GREEN}快速安装命令:${NC}"
-echo ""
-echo -e "${YELLOW}  bash <(curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh) -y${NC}"
-echo ""
-echo -e "${GREEN}或手动下载:${NC}  wget https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh && bash install.sh -y"
+echo -e "${CYAN}仅更新订阅时可使用新版脚本的 --update-subscription 参数，无需重装。${NC}"
 echo ""
 echo -e "${CYAN}========== 管理命令 ==========${NC}"
 echo -e "${GREEN}proxy-manager info${NC}     - 查看服务器和订阅信息"
-echo -e "${GREEN}proxy-manager sub${NC}      - 仅输出订阅地址"
+echo -e "${GREEN}proxy-manager sub${NC}      - 订阅地址或本地路径"
 echo -e "${GREEN}proxy-manager status${NC}   - 查看服务状态"
-echo -e "${GREEN}proxy-manager test${NC}     - 测试 Xray 与 Nginx 配置"
+echo -e "${GREEN}proxy-manager test${NC}     - 测试受管服务配置"
 echo -e "${GREEN}proxy-manager restart${NC}  - 重启服务"
 echo -e "${GREEN}proxy-manager log${NC}      - 查看日志"
 echo -e "${GREEN}proxy-manager uninstall${NC} - 卸载代理服务"
@@ -2621,10 +2517,12 @@ echo ""
 echo -e "${CYAN}GitHub:${NC} https://github.com/Evergreen05/xray-proxy-install"
 echo ""
 echo -e "${RED}重要提醒:${NC}"
-echo -e "1. 请在云服务器控制台安全组放行端口: ${YELLOW}${PROXY_PORTS[*]} ${SUB_PORT}${NC}"
+echo -e "1. 请在云服务器控制台安全组放行端口: ${YELLOW}${LISTEN_PORTS[*]}${NC}"
 echo -e "2. 请保存以上信息，用于配置客户端"
 echo -e "3. 请勿将订阅链接分享给他人"
-echo -e "4. TLS(8443) 组节点使用自签证书，客户端需启用 skip-cert-verify（Reality/XHTTP 组无需此项）"
-echo -e "5. XHTTP(8880) 组使用 Reality 安全层，需较新版本 mihomo/Clash Meta 内核"
-echo -e "6. 订阅链接为 HTTP 明文传输，建议在可信网络环境下载"
+echo -e "4. TLS(8443) 节点使用自签证书，请谨慎手动选择"
+echo -e "5. XHTTP(8880) 使用 Reality 直连同一服务器，不支持普通反向代理 CDN"
+if (( ! LOCAL_ONLY )); then
+    echo -e "6. 订阅链接为 HTTP 明文传输，建议在可信网络环境下载"
+fi
 echo -e "${BLUE}============================================================${NC}"

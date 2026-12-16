@@ -40,9 +40,19 @@ class InstallerTest(unittest.TestCase):
             (root / "bin" / name).symlink_to(tool)
         shutil.copyfile(HERE / "mock.sh", root / "mock")
         (root / "mock").chmod(0o700)
-        for name in "apt-get curl nginx sleep sysctl systemctl timeout".split():
+        for name in ("apt-get curl nginx sleep sysctl systemctl timeout "
+                     "df fallocate dd mkswap swapon swapoff").split():
             (root / "bin" / name).symlink_to(root / "mock")
         (root / "proc/net/tcp").touch()
+        self.meminfo = root / "proc/meminfo"
+        self.meminfo.write_text("MemTotal: 2097152 kB\nSwapTotal: 0 kB\n")
+        self.swaps = root / "proc/swaps"
+        self.swaps.write_text("Filename Type Size Used Priority\n")
+        self.fstab = root / "etc/fstab"
+        self.fstab.write_text("# mounted filesystems\n")
+        self.swapfile = root / "swapfile"
+        self.swap_events = root / "swap-actions"
+        self.sysctl = root / "etc/sysctl.d/99-proxy-optimized.conf"
         (root / "etc/nginx/nginx.conf").write_text(f"user test {os.getgid()};\n")
         (root / "etc/nginx/sites-enabled/default").symlink_to("../my-default")
         (root / "etc/nginx/my-default").write_text("# existing site\n")
@@ -54,6 +64,7 @@ class InstallerTest(unittest.TestCase):
         self.sub = root / "var/lib/xray-proxy/subscriptions"
         self.script = root / "install.sh"
         paths = r'/usr/local/|/usr/share/nginx/|/etc/|/var/|/proc/net/|/run"|/tmp"|/usr/lib/systemd/|/lib/systemd/'
+        paths += r'|/proc/meminfo|/proc/swaps|/swapfile|/swap\.img'
         script = re.sub(paths, lambda m: str(root) + m[0], SOURCE)
         script = script.replace('HEALTH_OK=1', 'if [[ $FAIL == signal ]]; then kill -TERM "$$"; fi\nHEALTH_OK=1')
         self.script.write_text(script.replace('[[ $EUID -eq 0 ]]', 'true'))
@@ -74,6 +85,114 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("部署完成", out)
         self.assertNotIn("配置问题", out)
         self.assertTrue((self.root / "etc/nginx/sites-enabled/default").is_symlink())
+
+    def test_swap_and_network_defaults(self):
+        self.meminfo.write_text("MemTotal: 2099072 kB\nSwapTotal: 0 kB\n")
+        self.install()
+        self.assertEqual(self.swapfile.read_text(), "1024M\n")
+        self.assertEqual(self.swapfile.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.fstab.read_text().count(" none swap "), 1)
+        actions = self.swap_events.read_bytes()
+        previous = self.fstab.read_bytes()
+        settings = self.sysctl.read_text()
+        self.assertIn("500Mbps", settings)
+        self.assertIn("net.core.rmem_max=6250000", settings)
+        self.assertIn("net.core.somaxconn=16384", settings)
+        self.assertNotIn("vm.swappiness", settings)
+        self.install()
+        self.assertEqual(self.fstab.read_bytes(), previous)
+        self.assertEqual(self.swap_events.read_bytes(), actions)
+        # Exercise interactive defaults with EOF at the prompts.
+        self.script.write_text(self.script.read_text().replace("&& [ ! -t 0 ]", "&& false"))
+        self.invoke(self.script)
+        self.assertEqual(self.sysctl.read_text(), settings)
+        self.assertEqual(self.swap_events.read_bytes(), actions)
+
+    def test_existing_swap_is_never_modified(self):
+        cases = [
+            (self.meminfo, "MemTotal: 2097152 kB\nSwapTotal: 256 kB\n"),
+            (self.swaps, "Filename Type Size Used Priority\n/dev/zram0 partition 10000 0 10\n"),
+            (self.fstab, "# boot\nUUID=abc none swap noauto 0 0\n"),
+            (self.swapfile, "existing, inactive"),
+            (self.root / "swap.img", "existing, inactive"),
+            (self.root / "etc/systemd/system/swap-test.swap", "[Swap]\n"),
+        ]
+        for path, content in cases:
+            with self.subTest(path=path):
+                old = path.read_text() if path.exists() else None
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+                fstab = self.fstab.read_bytes()
+                self.assertIn("保持原配置", self.invoke(self.script, "-y", fail="packages", status=1))
+                self.assertFalse(self.swap_events.exists())
+                self.assertEqual(path.read_text(), content)
+                self.assertEqual(self.fstab.read_bytes(), fstab)
+                if old is None:
+                    path.unlink()
+                else:
+                    path.write_text(old)
+        self.swapfile.symlink_to("missing")
+        self.invoke(self.script, "-y", fail="packages", status=1)
+        self.assertTrue(self.swapfile.is_symlink())
+        self.assertFalse(self.swap_events.exists())
+
+    def test_swap_failures_and_rollback(self):
+        original = self.fstab.read_bytes()
+        self.env["FREE_MB"] = "1150"
+        self.assertIn("空间不足", self.invoke(self.script, "-y", fail="packages", status=1))
+        self.assertFalse(self.swap_events.exists())
+        self.env.pop("FREE_MB")
+        for failure in ("mkswap", "swapon"):
+            with self.subTest(failure=failure):
+                self.assertIn("部署完成", self.invoke(self.script, "-y", fail=failure))
+                self.assertFalse(self.swapfile.exists())
+                self.assertEqual(self.fstab.read_bytes(), original)
+        self.invoke(self.script, "-y", fail="packages", status=1)
+        self.assertIn("swapoff ", self.swap_events.read_text())
+        self.assertFalse(self.swapfile.exists())
+        self.assertEqual(self.fstab.read_bytes(), original)
+
+    def test_local_only_no_web_service(self):
+        (self.root / "bin/nginx").unlink()
+        (self.root / "proc/net/tcp").write_text(f"0: 00000000:{10707:04X} 00000000:0000 0A\n")
+        out = self.invoke(self.script, "--local-only", "-y")
+        self.assertNotIn("http://192.0.2.1:", out)
+        self.assertFalse(self.nginx.exists())
+        self.assertNotIn("nginx", (self.root / "packages").read_text())
+        for name in ("nodes.txt", "nodes_base64.txt", "clash.yaml"):
+            self.assertEqual((self.sub / name).stat().st_mode & 0o777, 0o600)
+        self.assertIn("clash.yaml", self.invoke(self.manager, "sub"))
+        self.assertNotIn("10707", self.invoke(self.manager, "info"))
+        self.assertIn('SUB_PATH=""', self.env_file.read_text())
+        self.assertNotIn("Nginx", self.invoke(self.manager, "status"))
+        self.invoke(self.manager, "test")
+        self.invoke(self.manager, "restart")
+        self.invoke(self.script, "--update-subscription")
+        self.invoke(self.script, "-y")
+        self.assertFalse(self.nginx.exists())
+        self.invoke(self.manager, "uninstall", "-y")
+        self.assertNotIn("nginx", (self.root / "actions").read_text())
+        self.assertTrue(self.swapfile.exists())
+
+    def test_subscription_port_and_private_routing(self):
+        for port in ("0", "65536", "0443", "8443", "abc"):
+            self.env["SUB_PORT"] = port
+            self.assertIn("SUB_PORT", self.invoke(self.script, "-y", status=1))
+        self.env["SUB_PORT"] = "12080"
+        self.install()
+        self.assertIn("listen 12080;", self.nginx.read_text())
+        self.assertIn(":12080/", self.invoke(self.manager, "sub"))
+        self.env.pop("SUB_PORT")
+        self.install()
+        self.assertIn("listen 12080;", self.nginx.read_text())
+        config = json.loads(self.config.read_text())
+        self.assertEqual(config["routing"]["domainStrategy"], "IPOnDemand")
+        block, direct = config["routing"]["rules"]
+        self.assertEqual(block["outboundTag"], "block")
+        self.assertEqual(direct["outboundTag"], "direct")
+        for prefix in ("127.0.0.0/8", "169.254.0.0/16", "10.0.0.0/8", "::1/128", "fc00::/7"):
+            self.assertIn(prefix, block["ip"])
+        self.assertIn("旧端点", self.invoke(self.script, "--local-only", status=1))
 
     def test_install_and_manager(self):
         self.install()
@@ -107,39 +226,31 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(groups["Proxy"]["proxies"][0], "Auto")
         auto = groups["Auto"]
         self.assertEqual(auto["type"], "fallback")
-        self.assertEqual(auto["proxies"], groups["Reality"]["proxies"] + groups["XHTTP"]["proxies"])
-        self.assertTrue(set(auto["proxies"]).isdisjoint(groups["TLS"]["proxies"]))
-        self.assertEqual(groups["广告拦截"]["proxies"], ["REJECT", "PASS"])
-        self.assertEqual(groups["漏网之鱼"]["proxies"][0], "Proxy")
-        self.assertNotIn("global-client-fingerprint", cfg)
-        for name in ("AI", "YouTube", "Google", "GitHub", "Telegram", "流媒体", "电商"):
-            self.assertEqual(groups[name]["proxies"][0], "Proxy")
-        for name in ("Apple", "Microsoft", "游戏下载", "Google静态"):
-            self.assertEqual(groups[name]["proxies"][0], "DIRECT")
-        targets = set(nodes) | groups.keys() | {"PASS", "REJECT", "DIRECT"}
+        self.assertEqual(set(groups), {"Proxy", "Auto"})
+        self.assertCountEqual(groups["Proxy"]["proxies"][1:], nodes)
+        self.assertEqual(auto["proxies"], [n for n in nodes if not n.startswith("TLS-")])
+        for key in ("global-client-fingerprint", "mixed-port", "external-controller",
+                    "allow-lan", "find-process-mode"):
+            self.assertNotIn(key, cfg)
+        targets = set(nodes) | groups.keys() | {"REJECT", "DIRECT"}
         for group in groups.values():
             self.assertTrue(set(group["proxies"]) <= targets, group)
 
         rules = cfg["rules"]
-        self.assertEqual(rules[-1], "MATCH,漏网之鱼")
-        for early, late in [
-            ("DOMAIN,captive.apple.com,DIRECT", "DOMAIN-SUFFIX,apple.com,Apple"),
-            ("DOMAIN,www.googleadservices.com,电商", "RULE-SET,reject,广告拦截"),
-            ("DOMAIN-SUFFIX,gemini.google.com,AI", "DOMAIN-SUFFIX,google.com,Google"),
-            ("DOMAIN,youtubei.googleapis.com,YouTube", "DOMAIN-SUFFIX,googleapis.com,Google"),
-            ("DOMAIN-SUFFIX,github.com,GitHub", "RULE-SET,proxy,Proxy"),
-            ("RULE-SET,telegramcidr,Telegram,no-resolve", "RULE-SET,cncidr,DIRECT,no-resolve"),
-        ]:
-            self.assertLess(rules.index(early), rules.index(late))
+        self.assertEqual(rules[-1], "MATCH,Proxy")
+        self.assertIn("RULE-SET,reject,REJECT", rules)
+        self.assertIn("RULE-SET,direct,DIRECT", rules)
+        self.assertFalse(any("googleadservices" in rule or "linksynergy" in rule for rule in rules))
+        self.assertTrue(all(rule.isascii() for rule in rules))
         for rule in rules:
             self.assertIn(rule.removesuffix(",no-resolve").split(",")[-1], targets)
             if rule.startswith("IP-CIDR") or re.match(r"RULE-SET,\w+cidr,", rule):
                 self.assertTrue(rule.endswith(",no-resolve"), rule)
         providers = cfg["rule-providers"]
         self.assertEqual({r.split(",")[1] for r in rules if r.startswith("RULE-SET,")}, set(providers))
-        self.assertEqual(len(providers), 11)
+        self.assertEqual(set(providers), {"reject", "private", "direct", "proxy", "lancidr", "cncidr"})
         for name, provider in providers.items():
-            expected = "ipcidr" if name.endswith("cidr") else "classical" if name == "applications" else "domain"
+            expected = "ipcidr" if name.endswith("cidr") else "domain"
             self.assertEqual(provider["behavior"], expected)
             self.assertTrue(provider["url"].endswith(f"/{name}.txt"))
 
@@ -189,6 +300,8 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(after["proxies"], original["proxies"])
         self.assertEqual(after["proxy-groups"], original["proxy-groups"])
         self.assertEqual(len(next(g for g in after["proxy-groups"] if g["name"] == "Auto")["proxies"]), 4)
+        self.assertCountEqual(next(g for g in after["proxy-groups"] if g["name"] == "Proxy")["proxies"],
+                              ["Auto"] + [n["name"] for n in original["proxies"]])
         self.assertTrue(after["ipv6"] and after["dns"]["ipv6"])
         self.assertEqual(after["rule-providers"]["proxy"]["url"], "https://rules.example/release/proxy.txt")
         self.assertEqual(path.stat().st_mode, mode)
@@ -331,6 +444,7 @@ class InstallerTest(unittest.TestCase):
         (self.root / "proc/net/tcp").write_text("0: 00000000:01BB 00000000:0000 0A\n")
         self.assertIn("443", self.invoke(self.script, "-y", status=1))
         self.assertNotIn("stop", (self.root / "actions").read_text())
+        self.assertFalse(self.swap_events.exists())
 
     def test_legacy_upgrade_and_uninstall(self):
         self.install()

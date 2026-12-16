@@ -4,12 +4,12 @@
 
 [中文](README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v4.6.0-blue)
+![Version](https://img.shields.io/badge/version-v4.7.0-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e-commerce networks (v4.6.0). BBR optimization, auto Swap, Clash subscription, multi-distro support. Fragment splitting takes effect on the client subscription side only; the server no longer keeps an invalid fragment config.
+Xray installer v4.7.0 with a compact Clash Verge Rev / Mihomo profile, a VLESS subscription and Linux network tuning.
 
 </div>
 
@@ -39,12 +39,12 @@ VLESS + Reality + Vision + Fragment proxy one-click installer for cross-border e
 - A Linux server with **root** access
 - Supported OS: Ubuntu 16.04+, Debian 9+, CentOS 7+, RHEL 7+, Rocky/Alma/Anolis 8+, Fedora 29+, openSUSE, Arch, Alpine (bash required)
 - Kernel 4.9+ recommended (for BBR)
-- Open ports in your cloud security group: **443**, **8443**, **8880**, **10707**
+- Open **443**, **8443** and **8880**. HTTP subscriptions also require **10707** or your custom subscription port.
 - Install `curl` before running the script. It checks the public IPv4 address before installing dependencies.
 
 ### Update only the subscription
 
-For v4.5.8 standard and isolated installations, download and inspect the current script first. **Older installers ignore unknown arguments.** Check that the help output includes `--update-subscription` before running the update.
+For standard or isolated v4.5.8 and v4.6.0 installations with the original node format. **Older scripts ignore unknown arguments.** Check the downloaded script for support first. This command leaves Swap, bandwidth settings and server routing unchanged.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh -o install.sh &&
@@ -71,11 +71,23 @@ wget -qO- https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/
 
 ### Option 2: Unattended Install (-y flag)
 
-Skips all interactive prompts (does **not** auto-update system packages, does **not** configure Swap, uses 200Mbps default network parameters). `-y` mode is intended for repeated deployments or CI scenarios. To customize Swap size or network parameters, use interactive mode:
+Unattended installation skips the system package upgrade and tunes the network for **500 Mbps**. With no Swap configured, it creates `/swapfile` at half of Linux `MemTotal`, rounded down to whole MiB. A machine reporting 2 GiB gets 1 GiB of Swap.
+
+The installer preserves active Swap, entries in `/etc/fstab`, common swap files and detected systemd swap units or zram settings. It skips creation if the root filesystem would have less than 256 MiB free, tools are missing or detection fails. Unregistered inactive files in arbitrary locations may go undetected.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh) -y
 ```
+
+### Local subscription files
+
+Use `--local-only` with the updated installer to install Xray and generate private files (mode `0600`) without installing or managing Nginx or opening a subscription port. Use `proxy-manager sub` to find the paths. Copy `clash.yaml` via SFTP/SCP and import it in Clash Verge Rev. Repeat the import after an update.
+
+```bash
+bash install.sh -y --local-only
+```
+
+Reinstallation preserves local mode. The installer stops if a managed HTTP site is still configured to avoid serving new files publicly. For the default HTTP mode you can select a different subscription port at install time with `SUB_PORT=12080 bash install.sh -y`.
 
 ### Option 3: Manual Download & Run
 
@@ -97,15 +109,15 @@ bash install.sh
 
 ## Features
 
-- **Multi-protocol nodes**: Reality+Vision (primary/anti-detection), VLESS+TLS (backup), XHTTP+Reality (CDN-compatible); Fragment splitting is applied in the generated Clash subscription
+- **Three node types** connect to the same server using Reality + Vision, TLS or XHTTP + Reality.
 - **Single-domain, single-port Reality**: Default fronting target is `updates.cdn-apple.com:443`. The server only exposes one real Apple software-update CDN certificate on 443, avoiding the strong active-probing signature of multi-port/multi-site setups
 - **Dest preflight at deploy time**: Step 7 uses `openssl s_client -tls1_3 -alpn h2` to verify the target. Failing domains are dropped; if all fail, the script auto-falls back through the backup pool. If the pool also fails, it warns and continues without blocking deployment
 - **Client DNS** uses fake IPs, system resolution for local names, and separate direct and proxied DoH upstreams.
 - **Auto BBR optimization**: Intelligently calculates TCP buffer and connection queue parameters based on user-input bandwidth (Mbps) using a 100ms RTT formula
-- **Swap configuration**: Interactive mode asks whether to configure and how much (MB), recommended at 2× physical RAM; unattended mode (-y) skips entirely (creation failure in containers does not abort deployment)
-- **Clash subscription**: Auto-generates Clash Meta format subscription via Nginx HTTP endpoint
+- **Swap** preserves existing configurations. If absent, interactive setup prompts first and unattended setup allocates half of RAM.
+- **Clash subscriptions** support local files and HTTP downloads via Nginx.
 - **VLESS universal subscription**: Also generates base64-encoded `vless://` links (`nodes.txt` / `<sub-path>-vless` endpoint) for clients that do not support Clash Meta YAML (v2rayN/v2rayNG/Shadowrocket legacy versions)
-- **Routing** offers service selectors, automatic failover and an ad filter. The client refreshes [Loyalsoldier rules](https://github.com/Loyalsoldier/clash-rules) daily.
+- **Routing** covers LAN and domestic direct traffic, ad blocking and a proxy fallback.
 - **Auto certificates**: ECC P-256 self-signed certs (SAN covers all camouflage domains) with secure permission handling
 - **Pinned version**: Xray-core installed at a fixed version (v26.3.27), auto-fallback to latest on failure
 - **Config pre-check**: jq JSON validation + `xray run -test` semantic check before starting services
@@ -153,7 +165,7 @@ The script runs through **14 steps** (plus a pre-check and final output):
 |------|-------------|
 | Pre | Root privilege check & distro detection |
 | 1 | Acquire public IP + NTP clock sync check |
-| 2 | Memory check & Swap configuration (interactive: asks whether to configure and size; -y: skips) |
+| 2 | Keep existing Swap. If absent, prompt or create it automatically in unattended mode |
 | 3 | Record service state and check port conflicts. Recheck ports used by an active Xray service in step 6. |
 | 4 | System update & dependency installation |
 | 5 | Network kernel optimization (BBR/TCP/file descriptors; interactive: asks bandwidth for smart calculation; -y: uses defaults) |
@@ -162,7 +174,7 @@ The script runs through **14 steps** (plus a pre-check and final output):
 | 8 | Generate Xray config (3 inbounds: Reality + TLS + XHTTP) + config pre-check |
 | 9 | Generate self-signed ECC certificates (SAN covers camouflage domains) with secure permissions |
 | 10 | Generate Clash subscription config (3 nodes + DNS + routing rules) + VLESS universal subscription (`nodes.txt` / base64) |
-| 11 | Configure Nginx subscription endpoints (Clash + VLESS) |
+| 11 | Configure Nginx in HTTP mode only |
 | 12 | Configure systemd limits & start services (with auto cert-permission repair) |
 | 13 | Create `proxy-manager` CLI tool |
 | 14 | Check services, ports and both subscription responses before enabling services at boot and opening firewall ports |
@@ -183,13 +195,13 @@ This release uses a **single-domain, single-port Reality** design: the default f
 |------|------|----------|-----------|------------|---------|
 | Reality | 443 | VLESS | TCP + Vision | Reality | Primary, anti-detection; subscription includes Fragment |
 | TLS | 8443 | VLESS | TCP + Vision | TLS (self-signed) | Backup, SNI = Apple-Update domain |
-| XHTTP | 8880 | VLESS | XHTTP | Reality | CDN compatible, Reality security layer, SNI = Apple-Update domain |
+| XHTTP | 8880 | VLESS | XHTTP | Reality | Direct fallback, incompatible with standard reverse-proxy CDNs |
 
 - **Fragment**: TLS Client Hello fragmentation (100-200 bytes, 10-50ms interval) for enhanced anti-detection; applied by the Clash Meta client from the subscription side, Xray server no longer configures fragment
 - **Reality**: Single-domain, single-port — a probe only sees the real Apple software-update CDN certificate on 443. Default dest supports TLS1.3 + h2 with a clean certificate chain (Apple enterprise CA)
 - **Vision**: XTLS Vision flow control for high performance
 - **XHTTP**: HTTP/2-based XHTTP transport + Reality security layer (no self-signed cert needed), supports CDN relay
-- **Proxy group** defaults to `Auto`, preferring Reality and falling back to XHTTP. All three protocol groups remain available for manual selection.
+- **Node selection** under `Proxy` offers `Auto` and individual nodes.
 
 ## Reality Dest Selection & Self-Healing
 
@@ -217,17 +229,15 @@ This mechanism lets the script self-heal when the default domain becomes unavail
 
 Import the full YAML profile in Mihomo to use the routing and DNS policies. Clients that import individual VLESS links use their own settings.
 
-| Selector | Default | Options |
-| --- | --- | --- |
-| `Proxy` | `Auto` tries Reality nodes first, then XHTTP | Checks every 300 seconds while active. Self-signed TLS requires manual selection |
-| AI, Google, YouTube, Telegram, 流媒体 (streaming), 电商 (shopping), GitHub | Follow `Proxy` | Select a protocol or a direct connection per group |
-| Apple, Microsoft, 游戏下载 (game downloads), Google静态 (Google resources) | Direct | Switch to a proxy as needed. Google静态 uses the upstream `google` list |
-| 广告拦截 (ad blocking) | `REJECT` | Choose `PASS` to continue to the next matching rule |
-| 漏网之鱼 (unmatched traffic) | Follow `Proxy` | Optionally use a direct connection |
+| Group | Behavior |
+| --- | --- |
+| `Proxy` | Defaults to `Auto`. You can select any node manually, including self-signed TLS |
+| `Auto` | Checks every 300 seconds while in use, trying Reality nodes first and XHTTP second |
 
-- Local networks, connectivity checks and time services take priority. For shopping redirects, the exact hosts `www.googleadservices.com` and `click.linksynergy.com` go to the shopping group before the ad filter.
-- Service groups cover common domains. Gemini and Copilot take priority over their parent platforms, as do YouTube APIs. These protocols share one server, so failover cannot recover from a server outage.
-- The profile includes key domains and common private networks. Clients refresh 11 [Loyalsoldier rule sets](https://github.com/Loyalsoldier/clash-rules) every 24 hours. Rules relying on remote lists may be incomplete if the initial download fails. Network rules match known IPs without triggering DNS lookups, so unlisted domestic domains can reach the unmatched selector.
+Use rule mode. Local networks, connectivity checks and time services take priority. The profile blocks listed ad domains, routes domestic names and known domestic IPs directly, and sends remaining traffic through `Proxy`. All services share this policy. The nodes share one server, so failover cannot recover from a server outage.
+
+- Six [Loyalsoldier rule sets](https://github.com/Loyalsoldier/clash-rules) refresh daily. List-based routing may be incomplete if the first download fails.
+- Clash Verge Rev manages local ports and the controller. If you run standalone Mihomo, configure your own listener.
 - The default source is jsDelivr. Set `RULES_CDN_PREFIX=https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release` or specify a trusted HTTPS directory containing the same files when installing or updating.
 
 ## DNS Optimization
@@ -237,16 +247,16 @@ Import the full YAML profile in Mihomo to use the routing and DNS policies. Clie
 | Lookup | Default upstream |
 | --- | --- |
 | Private names, `.lan`, `.local`, `.home.arpa` | System DNS |
-| `.cn`, the direct list, Apple, iCloud, Google resources, connectivity checks and direct connections | AliDNS and Tencent DoH via `DIRECT` |
+| `.cn`, the direct list, connectivity checks and direct connections | AliDNS and Tencent DoH via `DIRECT` |
 | Other default lookups | Cloudflare and Google DoH via `Proxy` |
 | Resolver bootstrap and proxy hostnames | Plain DNS at `223.5.5.5` and `119.29.29.29` |
 
-In fake-IP mode, local suffixes, Windows, Apple and Android connectivity checks and common time services return real addresses. DNS policies match domains and can remain in effect after a manual change of service group. Client IPv6 defaults to off. To enable it, run `CLASH_IPV6=true bash install.sh --update-subscription`. The updater retains the previous rule source and IPv6 setting unless overridden. The Xray outbound policy stays unchanged.
+Local suffixes, connectivity checks and time services return real addresses. IPv6 defaults to off in the template. Enable it with `CLASH_IPV6=true bash install.sh --update-subscription`. Updates preserve the previous rule source and IPv6 flag unless overridden. Check any local DNS overrides in Clash Verge Rev.
 
 ### Server-side (Xray)
 
 - Xray built-in DNS: `https://1.1.1.1/dns-query` + `https://dns.google/dns-query` (DoH)
-- Freedom outbound `domainStrategy: UseIPv4` — immune to broken VPS resolvers or IPv6 fallback issues
+- Full installation uses `IPOnDemand` to check destination addresses against common private, loopback and link-local ranges before sending remaining traffic to `freedom` over IPv4.
 
 ## Post-Deployment Management
 
@@ -254,9 +264,9 @@ After deployment, use the `proxy-manager` command:
 
 ```bash
 proxy-manager info       # Server info, subscription URL, node parameters
-proxy-manager sub        # Print subscription URL only (easy to copy)
-proxy-manager status     # Xray & Nginx service status, port monitoring
-proxy-manager test       # Test Xray & Nginx config validity
+proxy-manager sub        # Subscription URLs or local file paths
+proxy-manager status     # Service status and ports
+proxy-manager test       # Check managed service configurations
 proxy-manager start      # Start all services
 proxy-manager stop       # Stop all services
 proxy-manager restart    # Restart all services
@@ -266,7 +276,7 @@ proxy-manager log        # View last 50 lines of Xray logs
 proxy-manager uninstall  # Completely uninstall (configs, certs, rules; add -y to skip confirmation)
 ```
 
-`proxy-manager test` checks both Xray and Nginx and exits with a nonzero status if either check fails. `start`, `stop` and `restart` also report the result for each service.
+Management commands handle Xray in local mode and both Xray and Nginx in HTTP mode.
 
 ## Required Ports
 
@@ -276,8 +286,8 @@ Ensure these ports are open in your cloud security group/firewall before deploym
 |------|----------|---------|
 | 443 | TCP | Reality primary node - Apple-Update (updates.cdn-apple.com) |
 | 8443 | TCP | VLESS TLS backup node (self-signed certificate) |
-| 8880 | TCP | VLESS XHTTP CDN-compatible node (Reality security layer) |
-| 10707 | TCP | Clash subscription HTTP endpoint (configurable) |
+| 8880 | TCP | VLESS XHTTP + Reality direct fallback |
+| 10707 | TCP | HTTP mode only. Set `SUB_PORT` during installation to change it |
 
 ## Client Setup
 
@@ -305,7 +315,7 @@ The script generates two subscription formats — choose by client type:
 
 ## System Tuning Parameters
 
-The script intelligently calculates kernel parameters based on user-input bandwidth (interactive mode) or a default 200Mbps (unattended mode):
+Both interactive and unattended installs default to **500 Mbps** for buffer and queue calculations. This setting does not cap or change the actual network speed.
 
 - **BBR congestion control** + `fq` qdisc
 - **TCP buffers**: Calculated from bandwidth (formula: bandwidth × 12500 bytes, 100ms RTT), capped at 64MB, floor at 1MB
@@ -314,7 +324,7 @@ The script intelligently calculates kernel parameters based on user-input bandwi
 - **TCP Fast Open**: Enabled
 - **MTU probing**: Automatic PMTU discovery
 - **File descriptors**: System-level 1,048,576; service-level 131,072
-- **Swap optimization**: swappiness=10, vfs_cache_pressure=50
+- **Existing Swap** retains its size and activation state. The installer no longer sets `vm.swappiness` or `vm.vfs_cache_pressure`.
 - **Timestamps/SACK/Window scaling**: All enabled
 - **Security hardening**: Source routing/redirects disabled, SYN cookies enabled
 
@@ -322,11 +332,11 @@ The script intelligently calculates kernel parameters based on user-input bandwi
 
 | Bandwidth | TCP Buffer | Conn Queue | Use Case |
 |-----------|-----------|------------|----------|
-| 100 Mbps | 1 MB | 8192 | Low-spec VPS |
-| 200 Mbps | 2 MB | 8192 | Standard proxy (default) |
-| 500 Mbps | 6 MB | 16384 | Mid-high spec server |
-| 1000 Mbps | 12 MB | 16384 | Gigabit server |
-| 2000+ Mbps | 25 MB | 32768 | 10G / high concurrency |
+| 100 Mbps | 1,250,000 B | 8192 | Low bandwidth |
+| 200 Mbps | 2,500,000 B | 8192 | Standard |
+| **500 Mbps** | **6,250,000 B** | **16384** | **Default** |
+| 1000 Mbps | 12,500,000 B | 16384 | Gigabit |
+| 2000 Mbps | 25,000,000 B | 32768 | Multi-gigabit |
 
 ## Dependencies
 
@@ -338,7 +348,7 @@ Auto-installed packages:
 | unzip | Xray archive extraction |
 | jq | JSON parsing |
 | openssl | Certificate generation, random bytes |
-| nginx | Subscription file HTTP server |
+| nginx | HTTP subscription mode only |
 | haveged | Entropy daemon (optional, failure ignored) |
 
 ## Security
@@ -352,6 +362,12 @@ Auto-installed packages:
 - **Config pre-check**: jq JSON validation + `xray run -test` semantic check; aborts and rolls back on failure; Reality dest is additionally preflighted for TLS1.3 + h2 in Step 7 with automatic fallback
 
 ## Version History
+
+### v4.7.0
+
+- Kept only `Proxy` and `Auto`. Removed service rules, shopping exceptions and fixed client listeners.
+- Both modes default to 500 Mbps. Unattended installs create half-RAM Swap only if no Swap is configured.
+- Added `--local-only`, `SUB_PORT` and private network restrictions on full installation. Corrected XHTTP + Reality CDN documentation.
 
 ### v4.6.0
 
@@ -538,7 +554,7 @@ This script is for learning and lawful use only. Users must comply with applicab
 ## Tech Stack
 
 - **Core**: Xray-core (VLESS + Reality + Vision + XHTTP); Fragment splitting is applied on the Clash subscription side
-- **Web Server**: Nginx
+- **Web server** Nginx in HTTP mode only
 - **Config formats**: JSON (Xray), YAML (Clash Meta)
 - **Encryption**: X25519 (Reality), ECC P-256 (self-signed TLS)
 - **Kernel**: BBR, FQ, TCP Fast Open
