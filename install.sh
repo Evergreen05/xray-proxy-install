@@ -4,7 +4,8 @@ set -e -o pipefail
 export LC_ALL=C
 
 # ============================================
-# Xray Proxy Install Script v4.7.1
+# Xray Proxy Install Script v4.7.2
+# v4.7.2: 恢复 v4.5.8 的客户端 DNS 和白名单规则，保留 Proxy / Auto
 # v4.7.1: 使用 Loyalsoldier 白名单示例中的 11 个规则集，保留 Proxy / Auto 两组
 # v4.7.0: 精简订阅，保留已有 Swap，统一带宽默认值，支持仅生成本地订阅
 # v4.6.0: 订阅单独更新，按域名分配 DNS，增加自动回退、应用策略和广告开关
@@ -50,7 +51,7 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 # 单一版本源：改这里即可同步 install.sh 头部注释与 proxy-manager 输出
-SCRIPT_VERSION="v4.7.1"
+SCRIPT_VERSION="v4.7.2"
 
 # 非交互模式支持
 AUTO_YES=0
@@ -408,57 +409,28 @@ profile:
   store-selected: true
   store-fake-ip: true
 
-# 仅引导解析和节点解析使用固定 IP。局域网交给系统，DoH 显式指定出口。
+# v4.5.8 的 DNS 配置。保留可选的客户端 IPv6 开关。
 dns:
-  enable: true
-  ipv6: ${CLASH_IPV6}
-  use-hosts: true
-  use-system-hosts: true
-  respect-rules: true
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  fake-ip-filter:
-    - '+.localhost'
-    - '+.lan'
-    - '+.local'
-    - '+.home.arpa'
-    - '+.msftconnecttest.com'
-    - '+.msftncsi.com'
-    - 'captive.apple.com'
-    - 'connectivitycheck.gstatic.com'
-    - 'connectivitycheck.android.com'
-    - '+.pool.ntp.org'
-    - 'time.windows.com'
-    - 'time.apple.com'
-  default-nameserver: [223.5.5.5, 119.29.29.29]
-  proxy-server-nameserver: [223.5.5.5, 119.29.29.29]
-  nameserver: &proxied
-    - 'https://1.1.1.1/dns-query#Proxy'
-    - 'https://8.8.8.8/dns-query#Proxy'
-  direct-nameserver: &domestic
-    - 'https://dns.alidns.com/dns-query#DIRECT'
-    - 'https://doh.pub/dns-query#DIRECT'
-  direct-nameserver-follow-policy: true
-  nameserver-policy:
-    '+.localhost': system
-    '+.lan': system
-    '+.local': system
-    '+.home.arpa': system
-    'rule-set:private': system
-    '+.msftconnecttest.com': *domestic
-    '+.msftncsi.com': *domestic
-    'captive.apple.com': *domestic
-    'connectivitycheck.gstatic.com': *domestic
-    'connectivitycheck.android.com': *domestic
-    '+.pool.ntp.org': *domestic
-    'time.windows.com': *domestic
-    'time.apple.com': *domestic
-    '+.cn': *domestic
-    'rule-set:icloud': *domestic
-    'rule-set:apple': *domestic
-    'rule-set:google': *proxied
-    'rule-set:proxy': *proxied
-    'rule-set:direct': *domestic
+    enable: true
+    ipv6: ${CLASH_IPV6}
+    default-nameserver: [223.5.5.5, 119.29.29.29, 114.114.114.114]
+    enhanced-mode: fake-ip
+    fake-ip-range: 198.18.0.1/16
+    # fake-ip-filter：以下域名返回真实 IP（不走 fake-ip），防止 Windows NCSI
+    # 网络连通性检测误判"无法访问 Internet"（TUN 模式关闭后缓存的 fake-ip 失效）
+    fake-ip-filter:
+      - "*.lan"
+      - "*.local"
+      - "+.msftconnecttest.com"
+      - "+.msftncsi.com"
+      - "+.apple.com"
+      - "+.icloud.com"
+    use-hosts: true
+    respect-rules: true
+    proxy-server-nameserver: [223.5.5.5, 119.29.29.29, 114.114.114.114]
+    nameserver: [223.5.5.5, 119.29.29.29, 114.114.114.114]
+    fallback: [1.1.1.1, 8.8.8.8]
+    fallback-filter: { geoip: true, geoip-code: CN, geosite: [gfw], ipcidr: [240.0.0.0/4], domain: [+.google.com, +.facebook.com, +.youtube.com] }
 
 proxies:
 ${CLASH_PROXIES}
@@ -481,8 +453,8 @@ ${GROUP_REALITY}${GROUP_XHTTP}${GROUP_TLS}
 ${GROUP_REALITY}${GROUP_XHTTP}
 rule-providers:
 CLASHEOF
-    # 只下载白名单模式实际引用的规则。gfw 和 tld-not-cn 用于另一套模式。
-    for provider in applications private reject icloud apple google proxy direct lancidr cncidr telegramcidr; do
+    # 与 v4.5.8 的声明保持一致。白名单实际引用其中 11 个规则集。
+    for provider in reject icloud apple google proxy direct private gfw tld-not-cn telegramcidr cncidr lancidr applications; do
         case "$provider" in
             applications) behavior=classical ;;
             *cidr) behavior=ipcidr ;;
@@ -501,31 +473,9 @@ PROVIDER
     cat << 'RULES'
 
 rules:
-  # 局域网与系统联网检查不依赖远程规则是否下载成功。
-  - DOMAIN-SUFFIX,localhost,DIRECT
-  - DOMAIN-SUFFIX,lan,DIRECT
-  - DOMAIN-SUFFIX,local,DIRECT
-  - DOMAIN-SUFFIX,home.arpa,DIRECT
-  - DOMAIN-SUFFIX,msftconnecttest.com,DIRECT
-  - DOMAIN-SUFFIX,msftncsi.com,DIRECT
-  - DOMAIN,captive.apple.com,DIRECT
-  - DOMAIN,connectivitycheck.gstatic.com,DIRECT
-  - DOMAIN,connectivitycheck.android.com,DIRECT
-  - DOMAIN-SUFFIX,pool.ntp.org,DIRECT
-  - DOMAIN,time.windows.com,DIRECT
-  - DOMAIN,time.apple.com,DIRECT
-  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
-  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
-  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
-  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-  - IP-CIDR6,::1/128,DIRECT,no-resolve
-  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
-  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
-
-  # 按 Loyalsoldier/clash-rules 白名单示例的顺序匹配。PROXY 对应本地 Proxy。
   - RULE-SET,applications,DIRECT
+  - DOMAIN,clash.razord.top,DIRECT
+  - DOMAIN,yacd.haishan.me,DIRECT
   - RULE-SET,private,DIRECT
   - RULE-SET,reject,REJECT
   - RULE-SET,icloud,DIRECT
@@ -533,11 +483,11 @@ rules:
   - RULE-SET,google,Proxy
   - RULE-SET,proxy,Proxy
   - RULE-SET,direct,DIRECT
-  - DOMAIN-SUFFIX,cn,DIRECT
-  # 仅检查已有 IP，不为网段匹配额外发起 DNS 查询。
-  - RULE-SET,lancidr,DIRECT,no-resolve
-  - RULE-SET,cncidr,DIRECT,no-resolve
-  - RULE-SET,telegramcidr,Proxy,no-resolve
+  - RULE-SET,lancidr,DIRECT
+  - RULE-SET,cncidr,DIRECT
+  - RULE-SET,telegramcidr,Proxy
+  - GEOIP,LAN,DIRECT
+  - GEOIP,CN,DIRECT
   - MATCH,Proxy
 RULES
 }

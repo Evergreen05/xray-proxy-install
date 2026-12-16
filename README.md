@@ -4,12 +4,12 @@
 
 **中文** · [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v4.7.1-blue)
+![Version](https://img.shields.io/badge/version-v4.7.2-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-Xray 一键安装脚本 v4.7.1，提供精简的 Clash Verge Rev / Mihomo 配置、VLESS 通用订阅和 Linux 网络参数配置。
+Xray 一键安装脚本 v4.7.2，提供精简的 Clash Verge Rev / Mihomo 配置、VLESS 通用订阅和 Linux 网络参数配置。
 
 </div>
 
@@ -46,7 +46,7 @@ Xray 一键安装脚本 v4.7.1，提供精简的 Clash Verge Rev / Mihomo 配置
 
 ### 已安装用户只更新订阅
 
-适用于 v4.5.8 标准版、独立版、v4.6.0 和 v4.7.0 的原始节点格式。**旧脚本会忽略未知参数**，请先检查新版帮助。此命令只更新订阅，不会调整 Swap、带宽或服务端路由。
+适用于 v4.5.8 标准版、独立版、v4.6.0、v4.7.0 和 v4.7.1 的原始节点格式。**旧脚本会忽略未知参数**，请先检查新版帮助。此命令只更新订阅，不会调整 Swap、带宽或服务端路由。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Evergreen05/xray-proxy-install/main/install.sh -o install.sh &&
@@ -114,7 +114,7 @@ bash install.sh
 - **三种节点** 可选 Reality + Vision、TLS 或 XHTTP + Reality。它们都连接同一台服务器。
 - **单域名单端口 Reality**：默认伪装目标为 `updates.cdn-apple.com:443`，一机仅暴露一个真实存在的苹果系统更新 CDN 证书，避免多端口/多公司站点被主动探测识别
 - **dest 部署时自动预检**：Step 7 用 `openssl s_client -tls1_3 -alpn h2` 实测目标，不满足则剔除；全部失败时从备用池自动替补；仍失败则告警继续部署不阻断
-- **客户端 DNS** 使用 fake-ip。局域网交给系统解析，国内与其他域名分别使用直连和代理 DoH。
+- **客户端 DNS** 恢复 v4.5.8 的 fake-IP、普通 DNS 和备用解析配置。
 - **自动 BBR 优化**：根据用户输入的带宽（Mbps）智能计算 TCP 缓冲区和连接队列参数（100ms RTT 公式）
 - **Swap** 保留已有配置。缺少 Swap 时，交互安装会先询问，无人值守安装自动按内存的一半创建。
 - **Clash 订阅** 支持本地文件和 Nginx HTTP 下载两种方式。
@@ -236,7 +236,7 @@ bash install.sh
 | `Proxy` | 默认选择 `Auto`，可以手选任一节点，包括自签证书 TLS |
 | `Auto` | 使用期间每 300 秒检查一次，优先选择可用的 Reality 节点，其次是 XHTTP |
 
-选择规则模式。两个分组共用同一台服务器，无法应对整机离线。订阅每 24 小时更新 [Loyalsoldier/clash-rules 白名单示例](https://github.com/Loyalsoldier/clash-rules#白名单模式-rules-配置方式推荐)实际引用的 11 个规则集，不增加业务分组。
+使用规则模式。订阅恢复 v4.5.8 的 [Loyalsoldier 白名单](https://github.com/Loyalsoldier/clash-rules)配置。与原版一致，声明 13 个规则集，其中 11 个参与匹配，`gfw` 和 `tld-not-cn` 未用于路由。规则集的更新间隔为 24 小时。
 
 | 规则集 | 动作 |
 | --- | --- |
@@ -245,9 +245,11 @@ bash install.sh
 | `icloud`、`apple` | 直连 |
 | `google`、`proxy` | 使用 `Proxy` |
 | `direct`、`lancidr`、`cncidr` | 直连 |
-| `telegramcidr`、其余未匹配流量 | 使用 `Proxy` |
+| `telegramcidr` | 使用 `Proxy` |
+| `GEOIP,LAN`、`GEOIP,CN` | 直连 |
+| `MATCH` | 其余流量走 `Proxy` |
 
-- 保留局域网、联网检测、校时和 `.cn` 直连。网段仅匹配已知 IP，不额外依赖 GeoIP 数据库。进程分流需要客户端能够识别进程，首次下载规则失败时列表分流可能不完整。
+- 网段规则允许解析域名后匹配 IP。保留原版两个管理面板域名的直连规则，取消新版针对 `.cn`、联网检测和校时域名的优先直连规则。
 - Clash Verge Rev 管理本地端口和控制器。模板不再指定监听端口，独立运行 Mihomo 时需自行配置本地入口。
 - 默认通过 jsDelivr 下载规则。可在安装或更新前设置 `RULES_CDN_PREFIX=https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release`，也可以指定提供相同文件的可信 HTTPS 目录。
 
@@ -255,14 +257,9 @@ bash install.sh
 
 ### 客户端（Mihomo）
 
-| 解析场景 | 默认上游 |
-| --- | --- |
-| 局域网名称、`.lan`、`.local`、`.home.arpa` | 系统 DNS |
-| `.cn`、国内直连列表、iCloud、Apple、联网检测及直连出口 | 阿里和腾讯 DoH，经 `DIRECT` |
-| `google`、`proxy` 及其他默认查询 | Cloudflare 和 Google DoH，经 `Proxy` |
-| DNS 服务器主机名的引导解析及节点域名解析 | `223.5.5.5` 和 `119.29.29.29`，普通 DNS |
-
-局域网后缀、联网检测和常用校时域名返回真实地址。模板默认关闭 IPv6。可用 `CLASH_IPV6=true bash install.sh --update-subscription` 开启。更新会沿用原模板的规则源和 IPv6 开关，显式传入时以新值为准。Clash Verge Rev 的 DNS 覆写可能改变最终配置。
+- 主解析、引导解析和节点解析使用 `223.5.5.5`、`119.29.29.29`、`114.114.114.114`。备用解析使用 `1.1.1.1` 和 `8.8.8.8`，并按原版 `fallback-filter` 筛选。客户端使用普通 DNS，查询连接遵循分流规则，直连查询没有 DoH 加密。
+- 保留 fake-IP。原版局域网、Windows 联网检测、Apple 和 iCloud 域名例外会返回真实地址。模板默认关闭 IPv6，更新时沿用已有开关和规则源。可用 `CLASH_IPV6=true bash install.sh --update-subscription` 启用 IPv6。
+- 需要可用的 GeoIP 和 GeoSite 数据。Mihomo v1.19.33 和 v1.19.35 仍支持原版 `fallback-filter.geosite`，但会显示弃用警告。若 DNS 表现与订阅不一致，请检查 Clash Verge Rev 当前配置中的 DNS 覆写。
 
 ### 服务端（Xray）
 
@@ -373,6 +370,10 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 - **配置预检**：jq 验证 JSON 合法性 + `xray run -test` 语义校验，不合格中止部署并回滚；Reality dest 在 Step 7 额外进行 TLS1.3 + h2 预检并自动替补
 
 ## 版本更新说明
+
+### v4.7.2
+
+- 将订阅的 `dns`、`rule-providers` 和 `rules` 恢复到 v4.5.8 的默认配置。保留 `Proxy` 和 `Auto` 两个分组，服务端配置不变。
 
 ### v4.7.1
 
@@ -553,7 +554,7 @@ proxy-manager uninstall
 
 ## 本地测试
 
-在 Linux 上以普通用户运行。需要 Bash、Python 3.9+、PyYAML、jq、OpenSSL 和常用命令行工具。安装 Nginx 后还会在本机回环端口测试真实 HTTP 响应。若 PATH 中有 `mihomo`，还会对 IPv4 和 IPv6 两种配置执行 `mihomo -t`。
+在 Linux 上以普通用户运行。需要 Bash、Python 3.9+、PyYAML、jq、OpenSSL 和常用命令行工具。安装 Nginx 后还会在本机回环端口测试真实 HTTP 响应。若 PATH 中有 `mihomo`，还会对 IPv4 和 IPv6 两种配置执行 `mihomo -t`。请将 `MIHOMO_GEODATA_DIR` 指向含有 `Country.mmdb` 和 `geosite.dat` 的目录（默认 `~/.config/mihomo`）。缺少数据时会跳过内核检查。
 
 ```bash
 bash -n install.sh

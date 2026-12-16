@@ -237,24 +237,29 @@ class InstallerTest(unittest.TestCase):
         for group in groups.values():
             self.assertTrue(set(group["proxies"]) <= targets, group)
 
+        # Preserve the original v4.5.8 order, including IP resolution and GeoIP fallback.
         rules = cfg["rules"]
-        self.assertEqual(rules[-1], "MATCH,Proxy")
-        expected_rules = [
-            "applications,DIRECT", "private,DIRECT", "reject,REJECT", "icloud,DIRECT",
-            "apple,DIRECT", "google,Proxy", "proxy,Proxy", "direct,DIRECT",
-            "lancidr,DIRECT,no-resolve", "cncidr,DIRECT,no-resolve", "telegramcidr,Proxy,no-resolve",
-        ]
-        self.assertEqual([r for r in rules if r.startswith("RULE-SET,")],
-                         [f"RULE-SET,{r}" for r in expected_rules])
-        self.assertFalse(any("googleadservices" in rule or "linksynergy" in rule for rule in rules))
-        self.assertTrue(all(rule.isascii() for rule in rules))
-        for rule in rules:
-            self.assertIn(rule.removesuffix(",no-resolve").split(",")[-1], targets)
-            if rule.startswith("IP-CIDR") or re.match(r"RULE-SET,\w+cidr,", rule):
-                self.assertTrue(rule.endswith(",no-resolve"), rule)
+        self.assertEqual(rules, [
+            "RULE-SET,applications,DIRECT",
+            "DOMAIN,clash.razord.top,DIRECT",
+            "DOMAIN,yacd.haishan.me,DIRECT",
+            "RULE-SET,private,DIRECT",
+            "RULE-SET,reject,REJECT",
+            "RULE-SET,icloud,DIRECT",
+            "RULE-SET,apple,DIRECT",
+            "RULE-SET,google,Proxy",
+            "RULE-SET,proxy,Proxy",
+            "RULE-SET,direct,DIRECT",
+            "RULE-SET,lancidr,DIRECT",
+            "RULE-SET,cncidr,DIRECT",
+            "RULE-SET,telegramcidr,Proxy",
+            "GEOIP,LAN,DIRECT",
+            "GEOIP,CN,DIRECT",
+            "MATCH,Proxy",
+        ])
         providers = cfg["rule-providers"]
-        self.assertEqual({r.split(",")[1] for r in rules if r.startswith("RULE-SET,")}, set(providers))
-        self.assertEqual(len(providers), 11)
+        referenced = {r.split(",")[1] for r in rules if r.startswith("RULE-SET,")}
+        self.assertEqual(set(providers), referenced | {"gfw", "tld-not-cn"})
         prefix = "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release"
         for name, provider in providers.items():
             expected = "ipcidr" if name.endswith("cidr") else "domain"
@@ -265,30 +270,22 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(provider["interval"], 86400)
             self.assertEqual(provider["path"], f"./ruleset/{name}.yaml")
 
-        dns = cfg["dns"]
         self.assertFalse(cfg["ipv6"])
-        self.assertFalse(dns["ipv6"])
-        self.assertTrue(dns["respect-rules"])
-        self.assertTrue(dns["proxy-server-nameserver"])
-        self.assertNotIn("fallback-filter", dns)
-        self.assertNotIn("fallback", dns)
-        for key, route in (("nameserver", "#Proxy"), ("direct-nameserver", "#DIRECT")):
-            self.assertGreaterEqual(len(dns[key]), 2)
-            for url in dns[key]:
-                self.assertTrue(url.startswith("https://") and url.endswith(route))
-        policies = dns["nameserver-policy"]
-        for name in ("icloud", "apple", "direct"):
-            self.assertEqual(policies[f"rule-set:{name}"], dns["direct-nameserver"])
-        for name in ("google", "proxy"):
-            self.assertEqual(policies[f"rule-set:{name}"], dns["nameserver"])
-        for name, servers in policies.items():
-            if name.startswith("rule-set:"):
-                self.assertEqual(providers[name.split(":")[1]]["behavior"], "domain")
-        for domain in dns["fake-ip-filter"]:
-            kind = "DOMAIN-SUFFIX" if domain.startswith("+.") else "DOMAIN"
-            self.assertIn(f"{kind},{domain.removeprefix('+.')},DIRECT", rules)
-            self.assertIn(domain, policies)
-        self.assertEqual(policies["+.home.arpa"], "system")
+        primary = ["223.5.5.5", "119.29.29.29", "114.114.114.114"]
+        self.assertEqual(cfg["dns"], {
+            "enable": True, "ipv6": False,
+            "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
+            "fake-ip-filter": ["*.lan", "*.local", "+.msftconnecttest.com",
+                               "+.msftncsi.com", "+.apple.com", "+.icloud.com"],
+            "use-hosts": True, "respect-rules": True,
+            "default-nameserver": primary, "proxy-server-nameserver": primary,
+            "nameserver": primary, "fallback": ["1.1.1.1", "8.8.8.8"],
+            "fallback-filter": {
+                "geoip": True, "geoip-code": "CN", "geosite": ["gfw"],
+                "ipcidr": ["240.0.0.0/4"],
+                "domain": ["+.google.com", "+.facebook.com", "+.youtube.com"],
+            },
+        })
 
     def test_subscription_update(self):
         self.script.write_text(self.script.read_text().replace(
@@ -364,6 +361,12 @@ class InstallerTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("mihomo"), "Mihomo binary is optional")
     def test_mihomo_config(self):
+        # Supply local data so the optional core check never downloads databases.
+        data = Path(os.environ.get("MIHOMO_GEODATA_DIR", Path.home() / ".config/mihomo"))
+        for filename in ("Country.mmdb", "geosite.dat"):
+            if not (data / filename).is_file():
+                self.skipTest(f"Set MIHOMO_GEODATA_DIR to a directory containing {filename}")
+            shutil.copyfile(data / filename, self.root / filename)
         self.install()
         for ipv6 in ("false", "true"):
             self.env["CLASH_IPV6"] = ipv6
