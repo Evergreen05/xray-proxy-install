@@ -237,25 +237,9 @@ class InstallerTest(unittest.TestCase):
         for group in groups.values():
             self.assertTrue(set(group["proxies"]) <= targets, group)
 
-        # Local traffic and system probes must work before providers finish loading.
-        lan = ["localhost", "lan", "local", "home.arpa"]
-        probes = ["msftconnecttest.com", "msftncsi.com"]
-        android = ["connectivitycheck.gstatic.com", "connectivitycheck.android.com"]
-        ipv4 = ["127.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16",
-                "172.16.0.0/12", "192.168.0.0/16"]
-        ipv6 = ["::1/128", "fc00::/7", "fe80::/10"]
+        # Preserve the original v4.5.8 order, including IP resolution and GeoIP fallback.
         rules = cfg["rules"]
         self.assertEqual(rules, [
-            *(f"DOMAIN-SUFFIX,{domain},DIRECT" for domain in lan + probes),
-            "DOMAIN,captive.apple.com,DIRECT",
-            *(f"DOMAIN,{domain},DIRECT" for domain in android),
-            "DOMAIN-SUFFIX,pool.ntp.org,DIRECT",
-            "DOMAIN,time.windows.com,DIRECT",
-            "DOMAIN,time.apple.com,DIRECT",
-            "DOMAIN,time.android.com,DIRECT",
-            *(f"IP-CIDR,{net},DIRECT,no-resolve" for net in ipv4),
-            *(f"IP-CIDR6,{net},DIRECT,no-resolve" for net in ipv6),
-            # Keep the original provider order, IP resolution and GeoIP fallback.
             "RULE-SET,applications,DIRECT",
             "DOMAIN,clash.razord.top,DIRECT",
             "DOMAIN,yacd.haishan.me,DIRECT",
@@ -275,7 +259,7 @@ class InstallerTest(unittest.TestCase):
         ])
         providers = cfg["rule-providers"]
         referenced = {r.split(",")[1] for r in rules if r.startswith("RULE-SET,")}
-        self.assertEqual(set(providers), referenced)
+        self.assertEqual(set(providers), referenced | {"gfw", "tld-not-cn"})
         prefix = "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release"
         for name, provider in providers.items():
             expected = "ipcidr" if name.endswith("cidr") else "domain"
@@ -291,11 +275,8 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(cfg["dns"], {
             "enable": True, "ipv6": False,
             "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
-            "fake-ip-filter": [*(f"+.{domain}" for domain in lan + probes),
-                               "+.apple.com", "+.icloud.com", *android,
-                               "+.pool.ntp.org", "time.windows.com", "time.android.com"],
-            "nameserver-policy": {**{f"+.{domain}": "system" for domain in lan},
-                                  "rule-set:private": "system"},
+            "fake-ip-filter": ["*.lan", "*.local", "+.msftconnecttest.com",
+                               "+.msftncsi.com", "+.apple.com", "+.icloud.com"],
             "use-hosts": True, "respect-rules": True,
             "default-nameserver": primary, "proxy-server-nameserver": primary,
             "nameserver": primary, "fallback": ["1.1.1.1", "8.8.8.8"],

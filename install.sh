@@ -4,8 +4,7 @@ set -e -o pipefail
 export LC_ALL=C
 
 # ============================================
-# Xray Proxy Install Script v4.7.4
-# v4.7.4: 恢复局域网、联网检测和校时直连，仅下载实际使用的规则集
+# Xray Proxy Install Script v4.7.3
 # v4.7.3: 默认沿用客户端的 IPv6 连接设置，保留旧版 DNS 行为
 # v4.7.2: 恢复 v4.5.8 的客户端 DNS 和白名单规则，保留 Proxy / Auto
 # v4.7.1: 使用 Loyalsoldier 白名单示例中的 11 个规则集，保留 Proxy / Auto 两组
@@ -53,7 +52,7 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 # 单一版本源：改这里即可同步 install.sh 头部注释与 proxy-manager 输出
-SCRIPT_VERSION="v4.7.4"
+SCRIPT_VERSION="v4.7.3"
 
 # 非交互模式支持
 AUTO_YES=0
@@ -420,34 +419,22 @@ profile:
   store-selected: true
   store-fake-ip: true
 
-# 局域网名称交给系统解析，公网沿用原有 DNS 和备用解析策略。
+# v4.5.8 的 DNS 配置。保留可选的客户端 IPv6 开关。
 dns:
     enable: true
     ipv6: ${dns_ipv6}
     default-nameserver: [223.5.5.5, 119.29.29.29, 114.114.114.114]
     enhanced-mode: fake-ip
     fake-ip-range: 198.18.0.1/16
-    # 局域网、联网检测和校时域名使用真实地址。Apple 例外已覆盖其检测和校时域名。
+    # fake-ip-filter：以下域名返回真实 IP（不走 fake-ip），防止 Windows NCSI
+    # 网络连通性检测误判"无法访问 Internet"（TUN 模式关闭后缓存的 fake-ip 失效）
     fake-ip-filter:
-      - "+.localhost"
-      - "+.lan"
-      - "+.local"
-      - "+.home.arpa"
+      - "*.lan"
+      - "*.local"
       - "+.msftconnecttest.com"
       - "+.msftncsi.com"
       - "+.apple.com"
       - "+.icloud.com"
-      - "connectivitycheck.gstatic.com"
-      - "connectivitycheck.android.com"
-      - "+.pool.ntp.org"
-      - "time.windows.com"
-      - "time.android.com"
-    nameserver-policy:
-      "+.localhost": system
-      "+.lan": system
-      "+.local": system
-      "+.home.arpa": system
-      "rule-set:private": system
     use-hosts: true
     respect-rules: true
     proxy-server-nameserver: [223.5.5.5, 119.29.29.29, 114.114.114.114]
@@ -476,8 +463,8 @@ ${GROUP_REALITY}${GROUP_XHTTP}${GROUP_TLS}
 ${GROUP_REALITY}${GROUP_XHTTP}
 rule-providers:
 CLASHEOF
-    # 仅声明白名单实际使用的规则集。DNS 的 geosite 从本地数据库读取。
-    for provider in reject icloud apple google proxy direct private telegramcidr cncidr lancidr applications; do
+    # 与 v4.5.8 的声明保持一致。白名单实际引用其中 11 个规则集。
+    for provider in reject icloud apple google proxy direct private gfw tld-not-cn telegramcidr cncidr lancidr applications; do
         case "$provider" in
             applications) behavior=classical ;;
             *cidr) behavior=ipcidr ;;
@@ -496,31 +483,6 @@ PROVIDER
     cat << 'RULES'
 
 rules:
-  # 远程规则下载前也能匹配常用局域网名称、联网检测和校时服务。
-  - DOMAIN-SUFFIX,localhost,DIRECT
-  - DOMAIN-SUFFIX,lan,DIRECT
-  - DOMAIN-SUFFIX,local,DIRECT
-  - DOMAIN-SUFFIX,home.arpa,DIRECT
-  - DOMAIN-SUFFIX,msftconnecttest.com,DIRECT
-  - DOMAIN-SUFFIX,msftncsi.com,DIRECT
-  - DOMAIN,captive.apple.com,DIRECT
-  - DOMAIN,connectivitycheck.gstatic.com,DIRECT
-  - DOMAIN,connectivitycheck.android.com,DIRECT
-  - DOMAIN-SUFFIX,pool.ntp.org,DIRECT
-  - DOMAIN,time.windows.com,DIRECT
-  - DOMAIN,time.apple.com,DIRECT
-  - DOMAIN,time.android.com,DIRECT
-  # 仅对已知的本地地址提前直连，避免为后续域名规则触发额外解析。
-  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
-  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
-  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
-  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-  - IP-CIDR6,::1/128,DIRECT,no-resolve
-  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
-  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
-
   - RULE-SET,applications,DIRECT
   - DOMAIN,clash.razord.top,DIRECT
   - DOMAIN,yacd.haishan.me,DIRECT
