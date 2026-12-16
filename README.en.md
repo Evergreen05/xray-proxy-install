@@ -4,12 +4,12 @@
 
 [中文](README.md) · **English**
 
-![Version](https://img.shields.io/badge/version-v4.7.2-blue)
+![Version](https://img.shields.io/badge/version-v4.7.3-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-Xray installer v4.7.2 with a compact Clash Verge Rev / Mihomo profile, a VLESS subscription and Linux network tuning.
+Xray installer v4.7.3 with a compact Clash Verge Rev / Mihomo profile, a VLESS subscription and Linux network tuning.
 
 </div>
 
@@ -256,7 +256,9 @@ Use rule mode. As in v4.5.8, the [Loyalsoldier whitelist](https://github.com/Loy
 ### Client (Mihomo)
 
 - Primary, bootstrap and proxy host lookups use `223.5.5.5`, `119.29.29.29` and `114.114.114.114`. The original `fallback-filter` selects fallback answers from `1.1.1.1` and `8.8.8.8`. Standard DNS follows routing rules. Direct queries do not use DoH encryption.
-- The fake-IP exceptions restore real addresses for the original LAN suffixes, Windows connectivity checks, Apple and iCloud. IPv6 defaults to off. The updater retains the previous IPv6 setting and rule source. Enable IPv6 with `CLASH_IPV6=true bash install.sh --update-subscription`.
+- The fake-IP exceptions restore real addresses for the original LAN suffixes, Windows connectivity checks, Apple and iCloud.
+- New installations default to `CLASH_IPV6=auto`, matching v4.5.7. The profile keeps `dns.ipv6: false` and leaves the top-level `ipv6` setting to the client. Set `true` or `false` to control both settings together.
+- Subscription updates preserve the previous settings and rule source. To remove a previous top-level `ipv6: false`, run `CLASH_IPV6=auto bash install.sh --update-subscription` with v4.7.3 or later and refresh your subscription in the client.
 - GeoIP and GeoSite data are required. Mihomo v1.19.33 and v1.19.35 accept the original `fallback-filter.geosite` setting with a deprecation warning. Check DNS overrides in Clash Verge Rev if the effective configuration differs from the subscription.
 
 ### Server-side (Xray)
@@ -368,6 +370,10 @@ Auto-installed packages:
 - **Config pre-check**: jq JSON validation + `xray run -test` semantic check; aborts and rolls back on failure; Reality dest is additionally preflighted for TLS1.3 + h2 in Step 7 with automatic fallback
 
 ## Version History
+
+### v4.7.3
+
+- Restore the previous default for IPv6 connections so the profile no longer blocks direct connections to IPv6 addresses by default. Existing installations can opt in with `CLASH_IPV6=auto`. Routing rules and nodes are unchanged.
 
 ### v4.7.2
 

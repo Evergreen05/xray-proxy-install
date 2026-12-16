@@ -4,7 +4,8 @@ set -e -o pipefail
 export LC_ALL=C
 
 # ============================================
-# Xray Proxy Install Script v4.7.2
+# Xray Proxy Install Script v4.7.3
+# v4.7.3: 默认沿用客户端的 IPv6 连接设置，保留旧版 DNS 行为
 # v4.7.2: 恢复 v4.5.8 的客户端 DNS 和白名单规则，保留 Proxy / Auto
 # v4.7.1: 使用 Loyalsoldier 白名单示例中的 11 个规则集，保留 Proxy / Auto 两组
 # v4.7.0: 精简订阅，保留已有 Swap，统一带宽默认值，支持仅生成本地订阅
@@ -51,7 +52,7 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 # 单一版本源：改这里即可同步 install.sh 头部注释与 proxy-manager 输出
-SCRIPT_VERSION="v4.7.2"
+SCRIPT_VERSION="v4.7.3"
 
 # 非交互模式支持
 AUTO_YES=0
@@ -68,7 +69,8 @@ for arg in "$@"; do
             echo "  --local-only  仅生成本地订阅文件，不安装或管理 Nginx，不开放订阅端口"
             echo "  --update-subscription  只更新 Clash 订阅模板，保留节点和服务"
             echo "  -h, --help  显示帮助"
-            echo "  可选环境变量: CLASH_IPV6=true|false，RULES_CDN_PREFIX=https://...，SUB_PORT=10707"
+            echo "  可选环境变量: CLASH_IPV6=auto|true|false，RULES_CDN_PREFIX=https://...，SUB_PORT=10707"
+            echo "  CLASH_IPV6=auto 恢复旧版行为，连接跟随客户端，DNS 不返回 AAAA。更新时不传则保留原设置。"
             exit 0
             ;;
         *)
@@ -317,8 +319,11 @@ check_subscription_options() {
     RULES_CDN_PREFIX=${RULES_CDN_PREFIX%/}
     [[ "$RULES_CDN_PREFIX" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9_./@%+~-]+)?$ ]] ||
         error "RULES_CDN_PREFIX 必须是 HTTPS 规则目录地址"
-    CLASH_IPV6=${CLASH_IPV6:-false}
-    [[ "$CLASH_IPV6" == true || "$CLASH_IPV6" == false ]] || error "CLASH_IPV6 只接受 true 或 false"
+    CLASH_IPV6=${CLASH_IPV6:-auto}
+    case "$CLASH_IPV6" in
+        auto|true|false) ;;
+        *) error "CLASH_IPV6 只接受 auto、true 或 false" ;;
+    esac
 }
 
 build_clash_nodes() {
@@ -393,12 +398,17 @@ PROXY
 }
 
 render_clash() {
-    local provider behavior
+    local provider behavior ipv6_line="" dns_ipv6=false
+    # 顶层开关也影响直接连接 IPv6 地址。旧版只设置了 DNS 开关。
+    if [[ "$CLASH_IPV6" != auto ]]; then
+        ipv6_line="ipv6: ${CLASH_IPV6}"
+        dns_ipv6=$CLASH_IPV6
+    fi
     cat << CLASHEOF
 # xray-proxy-install ${SCRIPT_VERSION}
 mode: rule
 log-level: info
-ipv6: ${CLASH_IPV6}
+${ipv6_line}
 # 延迟测试统一计时 + TCP 并发拨号，降低握手延迟
 unified-delay: true
 tcp-concurrent: true
@@ -412,7 +422,7 @@ profile:
 # v4.5.8 的 DNS 配置。保留可选的客户端 IPv6 开关。
 dns:
     enable: true
-    ipv6: ${CLASH_IPV6}
+    ipv6: ${dns_ipv6}
     default-nameserver: [223.5.5.5, 119.29.29.29, 114.114.114.114]
     enhanced-mode: fake-ip
     fake-ip-range: 198.18.0.1/16

@@ -4,12 +4,12 @@
 
 **中文** · [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v4.7.2-blue)
+![Version](https://img.shields.io/badge/version-v4.7.3-blue)
 [![GitHub](https://img.shields.io/badge/GitHub-Evergreen05%2Fxray--proxy--install-blue?logo=github)](https://github.com/Evergreen05/xray-proxy-install)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian%20%7C%20CentOS%20%7C%20Alpine-lightgrey)
 ![Xray-core](https://img.shields.io/badge/Xray--core-v26.3.27-green)
 
-Xray 一键安装脚本 v4.7.2，提供精简的 Clash Verge Rev / Mihomo 配置、VLESS 通用订阅和 Linux 网络参数配置。
+Xray 一键安装脚本 v4.7.3，提供精简的 Clash Verge Rev / Mihomo 配置、VLESS 通用订阅和 Linux 网络参数配置。
 
 </div>
 
@@ -258,7 +258,9 @@ bash install.sh
 ### 客户端（Mihomo）
 
 - 主解析、引导解析和节点解析使用 `223.5.5.5`、`119.29.29.29`、`114.114.114.114`。备用解析使用 `1.1.1.1` 和 `8.8.8.8`，并按原版 `fallback-filter` 筛选。客户端使用普通 DNS，查询连接遵循分流规则，直连查询没有 DoH 加密。
-- 保留 fake-IP。原版局域网、Windows 联网检测、Apple 和 iCloud 域名例外会返回真实地址。模板默认关闭 IPv6，更新时沿用已有开关和规则源。可用 `CLASH_IPV6=true bash install.sh --update-subscription` 启用 IPv6。
+- 保留 fake-IP。原版局域网、Windows 联网检测、Apple 和 iCloud 域名例外会返回真实地址。
+- 新安装默认使用 `CLASH_IPV6=auto`，与 v4.5.7 一致。订阅保留 `dns.ipv6: false`，省略顶层 `ipv6`，由客户端决定能否连接 IPv6 地址。设为 `true` 或 `false` 可同时开启或关闭两个开关。
+- 仅更新订阅会沿用现有开关和规则源。如果旧订阅写有顶层 `ipv6: false`，可用 v4.7.3 或更高版本执行 `CLASH_IPV6=auto bash install.sh --update-subscription`，再在客户端刷新订阅。
 - 需要可用的 GeoIP 和 GeoSite 数据。Mihomo v1.19.33 和 v1.19.35 仍支持原版 `fallback-filter.geosite`，但会显示弃用警告。若 DNS 表现与订阅不一致，请检查 Clash Verge Rev 当前配置中的 DNS 覆写。
 
 ### 服务端（Xray）
@@ -370,6 +372,10 @@ proxy-manager uninstall  # 完全卸载代理服务（含配置文件和证书�
 - **配置预检**：jq 验证 JSON 合法性 + `xray run -test` 语义校验，不合格中止部署并回滚；Reality dest 在 Step 7 额外进行 TLS1.3 + h2 预检并自动替补
 
 ## 版本更新说明
+
+### v4.7.3
+
+- 恢复旧版默认的 IPv6 连接行为，避免强制禁用 IPv6 导致直连 IPv6 地址失败。已有订阅可显式选择 `CLASH_IPV6=auto`，分流规则和节点保持不变。
 
 ### v4.7.2
 

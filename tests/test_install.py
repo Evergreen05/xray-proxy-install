@@ -270,7 +270,7 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(provider["interval"], 86400)
             self.assertEqual(provider["path"], f"./ruleset/{name}.yaml")
 
-        self.assertFalse(cfg["ipv6"])
+        self.assertNotIn("ipv6", cfg)
         primary = ["223.5.5.5", "119.29.29.29", "114.114.114.114"]
         self.assertEqual(cfg["dns"], {
             "enable": True, "ipv6": False,
@@ -286,6 +286,27 @@ class InstallerTest(unittest.TestCase):
                 "domain": ["+.google.com", "+.facebook.com", "+.youtube.com"],
             },
         })
+
+    def test_ipv6_compatibility(self):
+        self.install()
+        path = self.sub / "clash.yaml"
+        default = path.read_bytes()
+        # v4.7.2 wrote a global false even with no environment override.
+        previous = default.replace(b"mode: rule\n", b"mode: rule\nipv6: false\n")
+        path.write_bytes(previous)
+        self.invoke(self.script, "--update-subscription")
+        self.assertFalse(yaml.safe_load(path.read_text())["ipv6"])
+        for mode in ("auto", "true", "false", "auto"):
+            self.env["CLASH_IPV6"] = mode
+            self.invoke(self.script, "--update-subscription")
+            cfg = yaml.safe_load(path.read_text())
+            self.assertIs(cfg["dns"]["ipv6"], mode == "true")
+            if mode == "auto":
+                self.assertEqual(path.read_bytes(), default)
+            else:
+                self.assertIs(cfg["ipv6"], mode == "true")
+            self.env.pop("CLASH_IPV6")
+            self.assertIn("已是最新", self.invoke(self.script, "--update-subscription"))
 
     def test_subscription_update(self):
         self.script.write_text(self.script.read_text().replace(
@@ -368,7 +389,7 @@ class InstallerTest(unittest.TestCase):
                 self.skipTest(f"Set MIHOMO_GEODATA_DIR to a directory containing {filename}")
             shutil.copyfile(data / filename, self.root / filename)
         self.install()
-        for ipv6 in ("false", "true"):
+        for ipv6 in ("auto", "false", "true"):
             self.env["CLASH_IPV6"] = ipv6
             self.invoke(self.script, "--update-subscription")
             result = subprocess.run(["mihomo", "-t", "-d", self.root, "-f", self.sub / "clash.yaml"],
